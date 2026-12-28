@@ -9,9 +9,9 @@ using MateLite.UI;
 
 [assembly: AssemblyTitle("伴侣轻跑 · MateLite")]
 [assembly: AssemblyProduct("MateLite")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
-[assembly: AssemblyInformationalVersion("2.0.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyFileVersion("0.6.0.0")]
+[assembly: AssemblyInformationalVersion("0.6.0-preview")]
 
 namespace MateLite {
     public static class Program {
@@ -77,7 +77,7 @@ namespace MateLite {
                 }
             } catch (Exception ex) {
                 if (args.Contains("--test")) System.IO.File.WriteAllText("test-failure.txt", ex.ToString());
-                else MessageBox.Show(ex.Message, "伴侣轻跑 2.0", MessageBoxButton.OK, MessageBoxImage.Error);
+                else MessageBox.Show(ex.Message, "伴侣轻跑 0.6", MessageBoxButton.OK, MessageBoxImage.Error);
                 return 1;
             }
         }

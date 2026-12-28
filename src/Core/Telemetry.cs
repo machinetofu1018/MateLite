@@ -343,7 +343,7 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), Encoding.UTF8);
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 2.0  ·  极速验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6 预览版  ·  60 秒验证报告");
             sb.AppendLine("=========================================");
             sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
             sb.AppendLine("时间：" + summary.Timestamp + "  |  有效时长：" + summary.DurationSeconds.ToString("F1") + " 秒  |  核心隔离：" + (summary.IsolationOn ? "开启" : "关闭"));

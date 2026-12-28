@@ -13,7 +13,7 @@ namespace MateLite.Tests {
 
         public static void RunAll(MainWindow win) {
             var log = new StringBuilder();
-            log.AppendLine("=== MateLite 2.0 Automated SelfTest ===");
+            log.AppendLine("=== MateLite 0.6.0 Automated SelfTest ===");
 
             // 1. CPU Topology
             var topo = CpuTopology.Detect();
@@ -155,10 +155,27 @@ namespace MateLite.Tests {
             Assert(diff.Contains("[改善]"), "diff verdict");
             log.AppendLine("[OK] BenchStorage comparison OK");
 
-            // 7. UI 3-page navigation + visual screenshots
-            win.Navigate(0); win.SaveScreenshot("page-home.png");
+            // 7. UI 3-page navigation + visual screenshots (feed sample telemetry & demo chart for visual audit)
+            var demoA = new BenchSummary { Id = "优化前", Label = "原设置", StreamCpuTotal = 16.6, Stream3DTotal = 15.5, MediaSdk3D = 7.8, MateUiCpu = 3.0, VtsCpu = 6.5, FaceCpu = 4.3, Vts3D = 2.2, Face3D = 5.5, SystemCpu = 66.4, TotalGpu3D = 78.8, AvgFps = 218.4, Low1Fps = 105.9 };
+            var demoB = new BenchSummary { Id = "优化后", Label = "0.6 全链路", StreamCpuTotal = 10.2, Stream3DTotal = 8.4, MediaSdk3D = 3.9, MateUiCpu = 1.9, VtsCpu = 3.8, FaceCpu = 2.4, Vts3D = 1.4, Face3D = 2.8, SystemCpu = 58.1, TotalGpu3D = 71.2, AvgFps = 232.6, Low1Fps = 138.4 };
+            win.Navigate(0);
+            for (int k = 0; k < 14; k++) {
+                win.Home.UpdateTelemetry(new TelemetrySnapshot {
+                    SystemCpu = 52 + (k % 5) * 2.3, TotalGpu3D = 68 + (k % 4) * 3.1, TotalGpuEncode = 4.0,
+                    UsedVramMB = 6420, FreeRamMB = 19456, ToolCpu = 0.04,
+                    StreamPipelineCpu = 14.8 - k * 0.25 + (k % 3) * 0.6,
+                    StreamPipelineGpu3D = 13.5 - k * 0.2 + (k % 4) * 0.5,
+                    Components = new System.Collections.Generic.List<ComponentMetrics> {
+                        new ComponentMetrics { Key = "mate_ui", Name = "伴侣界面 (Electron)", Running = true, ProcessCount = 11, CpuPercent = 2.8, Gpu3DPercent = 0.2, GpuEncodePercent = 0, MemoryMB = 2180 },
+                        new ComponentMetrics { Key = "media_sdk", Name = "采集合成 (MediaSDK)", Running = true, ProcessCount = 1, CpuPercent = 2.6, Gpu3DPercent = 7.4, GpuEncodePercent = 7.8, MemoryMB = 392 },
+                        new ComponentMetrics { Key = "vts", Name = "Live2D (VTube Studio)", Running = true, ProcessCount = 1, CpuPercent = 6.3, Gpu3DPercent = 2.2, GpuEncodePercent = 0, MemoryMB = 640 },
+                        new ComponentMetrics { Key = "face", Name = "NVIDIA 面捕", Running = true, ProcessCount = 1, CpuPercent = 4.2, Gpu3DPercent = 5.4, GpuEncodePercent = 0, MemoryMB = 310 }
+                    }
+                });
+            }
+            win.SaveScreenshot("page-home.png");
             win.Navigate(1); win.SaveScreenshot("page-tune.png");
-            win.Navigate(2); win.SaveScreenshot("page-verify.png");
+            win.Navigate(2); win.Verify.PreviewComparison(demoA, demoB); win.SaveScreenshot("page-verify.png");
             win.Navigate(0);
             log.AppendLine("[OK] UI 3 pages rendered & screenshots saved (page-home.png, page-tune.png, page-verify.png)");
 

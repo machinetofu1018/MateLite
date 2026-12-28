@@ -15,8 +15,11 @@ namespace MateLite.UI {
 
         Button modeLiveBtn, modeGameBtn, startBtn;
         TextBox labelBox;
-        TextBlock progressText, diffText;
+        TextBlock progressText;
+        Border progressBarFill;
+        Grid progressBarGrid;
         ComboBox pickA, pickB;
+        ContentControl chartHost;
         bool gameMode = false;
         CancellationTokenSource cts;
         List<BenchSummary> history = new List<BenchSummary>();
@@ -29,10 +32,10 @@ namespace MateLite.UI {
         }
 
         void Build() {
-            var page = new StackPanel { Margin = new Thickness(28, 12, 28, 24) };
+            var page = new StackPanel { Margin = new Thickness(26, 16, 26, 24) };
 
             var top = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
-            var openDir = Theme.ActionButton("打开报告目录", Theme.CardAltBg, Theme.Ink, () => {
+            var openDir = Theme.ActionButton("打开报告目录", Theme.CardAltBg, Theme.InkSoft, () => {
                 AppPaths.EnsureDirs();
                 Process.Start(AppPaths.BenchmarkRoot);
             }, 14, 7);
@@ -40,36 +43,36 @@ namespace MateLite.UI {
             top.Children.Add(openDir);
 
             var titleBox = new StackPanel();
-            titleBox.Children.Add(Theme.Text("极速验证", 24, Theme.Ink, true));
-            titleBox.Children.Add(Theme.Text("60 秒快速量化每次优化的真实收益 · 无需 RTSS 也能测负载，有 RTSS 自动附带 1% Low", 12.5, Theme.Muted));
+            titleBox.Children.Add(Theme.Text("60 秒收益验证", 22, Theme.Ink, true));
+            titleBox.Children.Add(Theme.Text("直观量化优化前后 CPU / GPU 3D 降幅 · 免 RTSS 也能测，开启 RTSS 自动附带 1% Low", 12, Theme.Muted));
             top.Children.Add(titleBox);
             page.Children.Add(top);
 
             // Control card
             var ctrl = new StackPanel();
             var modeRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
-            startBtn = Theme.ActionButton("开始 60 秒验证", Theme.Accent, Theme.AccentDark, ToggleRun, 20, 9);
+            startBtn = Theme.PrimaryButton("开始 60 秒验证", ToggleRun, 20, 9);
             DockPanel.SetDock(startBtn, Dock.Right);
             modeRow.Children.Add(startBtn);
 
             var modes = new StackPanel { Orientation = Orientation.Horizontal };
-            modeLiveBtn = Theme.ActionButton("直播链路 60 秒（免游戏/可对比 OBS）", Theme.AccentSoft, Theme.Accent, () => SetMode(false), 14, 7);
+            modeLiveBtn = Theme.ActionButton("直播链路 60 秒（免游戏 / 可对比 OBS）", Theme.CyanSoft, Theme.Cyan, () => SetMode(false), 14, 7);
             modeLiveBtn.Margin = new Thickness(0, 0, 8, 0);
-            modeGameBtn = Theme.ActionButton("游戏前台 60 秒（实战对比）", Theme.CardAltBg, Theme.Muted, () => SetMode(true), 14, 7);
+            modeGameBtn = Theme.ActionButton("游戏前台 60 秒（实战对比）", Theme.WellBg, Theme.Muted, () => SetMode(true), 14, 7);
             modes.Children.Add(modeLiveBtn);
             modes.Children.Add(modeGameBtn);
             modeRow.Children.Add(modes);
             ctrl.Children.Add(modeRow);
 
             var tagRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-            var tl = Theme.Text("本次备注：", 13, Theme.Muted);
+            var tl = Theme.Text("本次备注：", 12.5, Theme.Muted);
             tl.Margin = new Thickness(0, 0, 8, 0);
             DockPanel.SetDock(tl, Dock.Left);
             tagRow.Children.Add(tl);
             labelBox = new TextBox {
-                Background = Theme.Brush(Theme.CardAltBg),
+                Background = Theme.Brush(Theme.WellBg),
                 Foreground = Theme.Brush(Theme.Ink),
-                CaretBrush = Theme.Brush(Theme.Accent),
+                CaretBrush = Theme.Brush(Theme.Cyan),
                 BorderBrush = Theme.Brush(Theme.BorderHex),
                 Padding = new Thickness(10, 6, 10, 6),
                 FontSize = 13,
@@ -78,56 +81,76 @@ namespace MateLite.UI {
             tagRow.Children.Add(labelBox);
             ctrl.Children.Add(tagRow);
 
-            progressText = Theme.Text("就绪：对比 OBS 时请分别单独运行 60 秒，保持相同 1080p60、HEVC NVENC 与相同画布素材。", 12.5, Theme.Muted);
+            // Visual progress bar
+            progressBarGrid = new Grid { Height = 6, Margin = new Thickness(0, 0, 0, 8) };
+            progressBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) });
+            progressBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            progressBarFill = new Border { CornerRadius = new CornerRadius(3), Background = Theme.Grad("#38BDF8", "#10B981", 0) };
+            Grid.SetColumn(progressBarFill, 0);
+            progressBarGrid.Children.Add(progressBarFill);
+            var barTrack = new Border { CornerRadius = new CornerRadius(3), Background = Theme.Brush(Theme.WellBg), Child = progressBarGrid };
+            ctrl.Children.Add(barTrack);
+
+            progressText = Theme.Text("就绪：对比 OBS 时请分别单独运行 60 秒，固定 1080p60、HEVC NVENC 与相同画布素材。", 12, Theme.Muted);
             ctrl.Children.Add(progressText);
             page.Children.Add(Theme.Card(ctrl, 20, 16));
 
-            // Comparison card
+            // Visual Comparison Chart Card
             var comp = new StackPanel();
-            comp.Children.Add(Theme.Text("优化前 / 优化后自动对比", 16, Theme.Ink, true));
-            var picks = new WrapPanel { Margin = new Thickness(0, 10, 0, 10) };
+            var cHead = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            var copyBtn = Theme.ActionButton("复制文字摘要", Theme.WellBg, Theme.InkSoft, CopyCurrentDiff, 12, 5);
+            DockPanel.SetDock(copyBtn, Dock.Right);
+            cHead.Children.Add(copyBtn);
+            cHead.Children.Add(Theme.Text("可视化收益对比图（优化前 A vs 优化后 B）", 15.5, Theme.Ink, true));
+            comp.Children.Add(cHead);
+
+            var picks = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
             var la = Theme.Text("基线 A：", 12.5, Theme.Muted); la.Margin = new Thickness(0, 0, 6, 0);
-            pickA = Theme.DarkComboBox(280, false); pickA.Margin = new Thickness(0, 0, 16, 4);
+            pickA = Theme.DarkComboBox(290); pickA.Margin = new Thickness(0, 0, 16, 4);
             pickA.SelectionChanged += delegate { UpdateDiff(); };
             var lb = Theme.Text("对比 B：", 12.5, Theme.Muted); lb.Margin = new Thickness(0, 0, 6, 0);
-            pickB = Theme.DarkComboBox(280, false); pickB.Margin = new Thickness(0, 0, 8, 4);
+            pickB = Theme.DarkComboBox(290); pickB.Margin = new Thickness(0, 0, 8, 4);
             pickB.SelectionChanged += delegate { UpdateDiff(); };
             picks.Children.Add(la); picks.Children.Add(pickA);
             picks.Children.Add(lb); picks.Children.Add(pickB);
             comp.Children.Add(picks);
 
-            diffText = Theme.Text("尚无对比记录。", 13, Theme.Ink);
-            diffText.FontFamily = new System.Windows.Media.FontFamily("Consolas, Microsoft YaHei UI");
-            diffText.LineHeight = 22;
-            var diffBox = Theme.Card(diffText, 16, 14, Theme.CardAltBg);
-            diffBox.Margin = new Thickness(0);
-            comp.Children.Add(diffBox);
+            chartHost = new ContentControl();
+            var chartWell = Theme.Card(chartHost, 18, 16, Theme.WellBg, Theme.BorderSoft);
+            chartWell.Margin = new Thickness(0);
+            comp.Children.Add(chartWell);
             page.Children.Add(Theme.Card(comp, 20, 16));
 
-            Root = new ScrollViewer {
-                Content = page,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-            };
+            Root = Theme.DarkScroll(page);
+        }
+
+        public void PreviewComparison(BenchSummary a, BenchSummary b) {
+            chartHost.Content = Charts.ComparisonChart(a, b);
+        }
+
+        void SetProgress(double frac) {
+            frac = Math.Max(0, Math.Min(1, frac));
+            progressBarGrid.ColumnDefinitions[0].Width = new GridLength(frac, GridUnitType.Star);
+            progressBarGrid.ColumnDefinitions[1].Width = new GridLength(1.0 - frac, GridUnitType.Star);
         }
 
         void SetMode(bool isGame) {
             if (cts != null) return;
             gameMode = isGame;
-            modeLiveBtn.Background = Theme.Brush(!isGame ? Theme.AccentSoft : Theme.CardAltBg);
-            modeLiveBtn.Foreground = Theme.Brush(!isGame ? Theme.Accent : Theme.Muted);
-            modeGameBtn.Background = Theme.Brush(isGame ? Theme.AccentSoft : Theme.CardAltBg);
-            modeGameBtn.Foreground = Theme.Brush(isGame ? Theme.Accent : Theme.Muted);
+            modeLiveBtn.Background = Theme.Brush(!isGame ? Theme.CyanSoft : Theme.WellBg);
+            modeLiveBtn.Foreground = Theme.Brush(!isGame ? Theme.Cyan : Theme.Muted);
+            modeGameBtn.Background = Theme.Brush(isGame ? Theme.CyanSoft : Theme.WellBg);
+            modeGameBtn.Foreground = Theme.Brush(isGame ? Theme.Cyan : Theme.Muted);
             progressText.Text = isGame
-                ? "游戏前台模式：点击开始后切回游戏，切出自动暂停累计；如已开启 RTSS 将自动记录均帧与 1% Low。"
-                : "直播链路模式：无需启动游戏或 RTSS，连续采样 60 秒伴侣/VTS/OBS 真实 CPU 与 GPU 3D 消耗。";
+                ? "游戏前台模式：点击开始后切回游戏，切出自动暂停；如运行 RTSS 将自动记录均帧与 1% Low。"
+                : "直播链路模式：无需游戏或 RTSS，连续采样 60 秒伴侣/VTS/OBS 真实 CPU 与 GPU 3D 消耗。";
         }
 
         async void ToggleRun() {
             if (cts != null) {
                 cts.Cancel();
                 startBtn.IsEnabled = false;
-                progressText.Text = "正在停止并保存当前数据…";
+                progressText.Text = "正在停止并保存数据…";
                 return;
             }
             cts = new CancellationTokenSource();
@@ -135,6 +158,7 @@ namespace MateLite.UI {
             startBtn.Background = Theme.Brush(Theme.AmberSoft);
             startBtn.Foreground = Theme.Brush(Theme.Amber);
             modeLiveBtn.IsEnabled = modeGameBtn.IsEnabled = false;
+            SetProgress(0);
 
             string label = labelBox.Text.Trim();
             string gameProc = host.Config.GameProcess;
@@ -146,11 +170,13 @@ namespace MateLite.UI {
                 if (summary != null && summary.Samples >= 3) {
                     BenchStorage.Save(summary);
                     ReloadHistory();
-                    host.ShowToast("验证报告已保存", string.Format("共 {0:F1} 秒 · 直播链路 CPU {1} · 3D {2}",
+                    SetProgress(1.0);
+                    host.ShowToast("验证报告已保存", string.Format("共 {0:F1} 秒 · 链路 CPU {1} · 3D {2}",
                         summary.DurationSeconds, BenchStorage.Fmt(summary.StreamCpuTotal, "%"), BenchStorage.Fmt(summary.Stream3DTotal, "%")), false);
-                    progressText.Text = string.Format("已完成 {0}（{1:F1} 秒 / {2} 点）。已在下方自动与上一轮对比。",
+                    progressText.Text = string.Format("已完成 {0}（{1:F1} 秒 / {2} 点），下方柱状图已更新。",
                         summary.Id, summary.DurationSeconds, summary.Samples);
                 } else {
+                    SetProgress(0);
                     progressText.Text = "已取消（有效样本不足，未保存）。";
                 }
             } catch (Exception ex) {
@@ -159,8 +185,8 @@ namespace MateLite.UI {
                 cts.Dispose();
                 cts = null;
                 startBtn.Content = "开始 60 秒验证";
-                startBtn.Background = Theme.Brush(Theme.Accent);
-                startBtn.Foreground = Theme.Brush(Theme.AccentDark);
+                startBtn.Background = Theme.Grad("#38BDF8", "#60A5FA", 15);
+                startBtn.Foreground = Theme.Brush(Theme.CyanInk);
                 startBtn.IsEnabled = modeLiveBtn.IsEnabled = modeGameBtn.IsEnabled = true;
             }
         }
@@ -175,9 +201,8 @@ namespace MateLite.UI {
 
             using (var meter = new TelemetryEngine())
             using (var rtss = new OptionalRtssReader(targetPid)) {
-                meter.Sample(gameProc, live2d); // warm up deltas
+                meter.Sample(gameProc, live2d);
                 Thread.Sleep(900);
-
                 var points = new List<TelemetrySnapshot>();
                 double validSec = 0;
                 var tick = Stopwatch.StartNew();
@@ -191,22 +216,21 @@ namespace MateLite.UI {
                     }
                     double dt = tick.Elapsed.TotalSeconds - stepStart;
                     if (fgOk) {
-                        var snap = meter.Sample(gameProc, live2d);
-                        points.Add(snap);
+                        points.Add(meter.Sample(gameProc, live2d));
                         validSec += dt;
                     }
                     double curSec = validSec;
                     int frames = rtss.FrameMs.Count;
                     host.Dispatcher.BeginInvoke(new Action(() => {
+                        SetProgress(curSec / 60.0);
                         progressText.Text = fgOk
-                            ? string.Format("采集中… {0:F0} / 60 秒（已采 {1} 点{2}）",
+                            ? string.Format("采集中… {0:F0} / 60 秒（{1} 个有效点{2}）",
                                 Math.Min(60, curSec), points.Count, frames > 0 ? " · RTSS " + frames + " 帧" : "")
                             : "等待切回游戏窗口（已暂停计时）…";
                     }));
                 }
 
                 if (points.Count < 3) return null;
-
                 var s = new BenchSummary {
                     Id = DateTime.Now.ToString("yyyyMMdd-HHmmss"),
                     Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
@@ -249,21 +273,15 @@ namespace MateLite.UI {
             }
         }
 
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern IntPtr GetForegroundWindow();
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
 
         static bool IsForeground(string procName) {
             if (string.IsNullOrWhiteSpace(procName)) return false;
-            int pid;
-            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
             if (pid <= 0) return false;
-            try {
-                using (var p = Process.GetProcessById(pid)) {
-                    return string.Equals(p.ProcessName, procName, StringComparison.OrdinalIgnoreCase);
-                }
-            } catch { return false; }
+            try { using (var p = Process.GetProcessById(pid)) return string.Equals(p.ProcessName, procName, StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         static double Avg(IEnumerable<double> vals) {
@@ -275,10 +293,7 @@ namespace MateLite.UI {
             var vals = new List<double>();
             foreach (var s in snaps) {
                 var c = s.Components.FirstOrDefault(x => x.Key == key);
-                if (c != null) {
-                    double v = sel(c);
-                    if (v >= 0 && !double.IsNaN(v)) vals.Add(v);
-                }
+                if (c != null) { double v = sel(c); if (v >= 0 && !double.IsNaN(v)) vals.Add(v); }
             }
             return vals.Count == 0 ? -1 : vals.Average();
         }
@@ -294,28 +309,28 @@ namespace MateLite.UI {
                     pickA.Items.Add(name);
                     pickB.Items.Add(name);
                 }
-                if (history.Count >= 2) {
-                    pickA.SelectedIndex = 1; // older as baseline A
-                    pickB.SelectedIndex = 0; // newest as comparison B
-                } else if (history.Count == 1) {
-                    pickA.SelectedIndex = 0;
-                    pickB.SelectedIndex = 0;
-                }
-            } finally {
-                bindingHistory = false;
-            }
+                if (history.Count >= 2) { pickA.SelectedIndex = 1; pickB.SelectedIndex = 0; }
+                else if (history.Count == 1) { pickA.SelectedIndex = 0; pickB.SelectedIndex = 0; }
+            } finally { bindingHistory = false; }
             UpdateDiff();
         }
 
         void UpdateDiff() {
             if (bindingHistory) return;
             if (history.Count < 2 || pickA.SelectedIndex < 0 || pickB.SelectedIndex < 0) {
-                diffText.Text = history.Count == 1
-                    ? "已完成 1 次验证（" + history[0].Id + "），再完成 1 次即可自动计算前后收益差值。"
-                    : "尚无验证记录。建议先在未优化状态下跑一次「直播链路 60 秒」作为基线 A，再应用优化跑一次作为对比 B。";
+                chartHost.Content = Charts.ComparisonChart(null, null);
                 return;
             }
-            diffText.Text = BenchStorage.CompareText(history[pickA.SelectedIndex], history[pickB.SelectedIndex]);
+            chartHost.Content = Charts.ComparisonChart(history[pickA.SelectedIndex], history[pickB.SelectedIndex]);
+        }
+
+        void CopyCurrentDiff() {
+            if (history.Count < 2 || pickA.SelectedIndex < 0 || pickB.SelectedIndex < 0) {
+                host.ShowToast("暂无可复制对比", "请先完成两次 60 秒验证。", true);
+                return;
+            }
+            Clipboard.SetText(BenchStorage.CompareText(history[pickA.SelectedIndex], history[pickB.SelectedIndex]));
+            host.ShowToast("已复制文字对比报告", "可直接粘贴分享或留档。", false);
         }
     }
 }
