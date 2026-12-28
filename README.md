@@ -48,3 +48,7 @@ pwsh -NoProfile -File .\src\build.ps1
 | `src/Frames.cs`、`src/Measure.cs` | 帧数据和测量 |
 
 本项目为独立工具，与抖音直播伴侣、VTube Studio 和 RTSS 的开发方无隶属关系。
+
+## 开源许可
+
+伴侣轻跑采用 [MIT 许可证](LICENSE)。欢迎使用、修改和分发，包括商业用途。分发软件副本或实质性部分时，请保留版权声明和许可声明。
