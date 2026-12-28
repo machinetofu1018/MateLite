@@ -1,7 +1,18 @@
-# 反馈与开发
+# 贡献与开发指南
 
-请在 Issues 中说明 Windows 版本、直播伴侣版本、显卡型号、捕获方式，以及是否开启 VTube Studio 或 RTSS。附上复现步骤、预期结果和实际结果。性能问题请注明输出分辨率、目标帧率和对比时使用的游戏场景。
+欢迎提交 Issue 与 Pull Request！反馈性能或兼容性问题时，请附带：
+- CPU / GPU 型号与 Windows 版本；
+- 抖音直播伴侣版本号、输出分辨率/帧率/编码器；
+- 是否开启 VTube Studio / NVIDIA 面捕 / RTSS；
+- 问题复现步骤及「极速验证」导出的脱敏报告（分享前请确认不包含个人敏感路径或推流信息）。
 
-请先遮盖账号、推流地址、密钥和本机路径。不要提交完整直播配置或未经检查的诊断目录。
+## 本地构建与自检
 
-修改代码后运行 `pwsh -NoProfile -File .\src\stage.ps1`。涉及场景切换时，请分别检查普通和 Live2D 模式，并确认找不到唯一来源时原配置保持不变。在合并请求中记录实际验证过的环境和仍未覆盖的情况。
+修改源码后，运行以下命令编译并执行非破坏自动化自检：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build.ps1
+.\MateLiteSuite.exe --test
+```
+
+确认无 `test-failure.txt` 且 `selftest-report.txt` 全部 `[OK]` 后再提交代码。
