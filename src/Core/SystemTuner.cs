@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -8,11 +9,9 @@ using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 namespace MateLite.Core {
-    /// <summary>
-    /// Strict schema backup for Windows Game Mode registry values (SchemaVersion defaults to 0 so empty {} fails validation, fixes 高-07).
-    /// </summary>
     public sealed class GameModeBackup {
         public int SchemaVersion = 0;
+        public long GlobalSeq;
         public bool AutoExisted;
         public int AutoValue;
         public int AutoKind = (int)RegistryValueKind.DWord;
@@ -28,9 +27,6 @@ namespace MateLite.Core {
         public int Kind = (int)RegistryValueKind.DWord;
     }
 
-    /// <summary>
-    /// Backup for Unity PlayerPrefs fullscreen/resolution registry values under HKCU\Software\Denchi\VTube Studio.
-    /// </summary>
     public sealed class VtsWindowBackup {
         public int SchemaVersion = 0;
         public List<VtsRegEntry> Entries = new List<VtsRegEntry>();
@@ -65,7 +61,37 @@ namespace MateLite.Core {
         const string GameBarKey = @"Software\Microsoft\GameBar";
         const string VtsUnityKey = @"Software\Denchi\VTube Studio";
         static string GameModeBackupFile { get { return Path.Combine(AppPaths.BackupRoot, "system", "gamemode-backup.json"); } }
-        static string VtsWindowBackupFile { get { return Path.Combine(AppPaths.BackupRoot, "vts", "unity-window-backup.json"); } }
+
+        static readonly string[] AllowedVtsWindowPrefixes = {
+            "Screenmanager Fullscreen mode_h",
+            "Screenmanager Resolution Width_h",
+            "Screenmanager Resolution Height_h",
+            "Screenmanager Resolution Use Native_h"
+        };
+
+        public static bool IsAllowedVtsWindowValueName(string name) {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            return AllowedVtsWindowPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase) && name.Length > p.Length);
+        }
+
+        /// <summary>
+        /// Unified proportional 720p target window sizing shared across JSON, Unity Registry, and SafeLaunch (fixes 中-05).
+        /// </summary>
+        public static void ComputeTargetVtsWindow720p(int curW, int curH, out int targetW, out int targetH) {
+            if (curW > 0 && curH > 0) {
+                int nw, nh;
+                if (VtsOptimizer.ComputeDownscaledWindow(curW, curH, 1280, 720, out nw, out nh)) {
+                    targetW = nw;
+                    targetH = nh;
+                } else {
+                    targetW = curW;
+                    targetH = curH;
+                }
+            } else {
+                targetW = 1280;
+                targetH = 720;
+            }
+        }
 
         public static SystemHealthReport Inspect() {
             var r = new SystemHealthReport();
@@ -118,12 +144,9 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Strict raw JSON validation for GameModeBackup before restoring registry (fixes 高-07).
-        /// Rejects empty {}, missing SchemaVersion, missing Existed flags, or invalid RegistryValueKind.
+        /// Shared strict raw-JSON validator for GameModeBackup used by BOTH standalone & unified batch restore (fixes 高-06).
         /// </summary>
-        public static GameModeBackup ParseAndValidateGameModeBackup(string rawJson) {
-            var js = new JavaScriptSerializer();
-            var d = js.Deserialize<Dictionary<string, object>>(rawJson);
+        public static GameModeBackup ValidateGameModeBackupRaw(Dictionary<string, object> d) {
             if (d == null) throw new InvalidDataException("游戏模式备份不是有效 JSON 对象。");
             string[] required = { "SchemaVersion", "AutoExisted", "AutoValue", "AutoKind", "AllowExisted", "AllowValue", "AllowKind" };
             foreach (var k in required) {
@@ -134,10 +157,13 @@ namespace MateLite.Core {
             int ver = Convert.ToInt32(d["SchemaVersion"]);
             if (ver != 1) throw new InvalidDataException("不支持的游戏模式备份版本：" + ver);
             int k1 = Convert.ToInt32(d["AutoKind"]), k2 = Convert.ToInt32(d["AllowKind"]);
-            if (!Enum.IsDefined(typeof(RegistryValueKind), k1) || !Enum.IsDefined(typeof(RegistryValueKind), k2))
+            if (!IsSupportedRegIntKind(k1) || !IsSupportedRegIntKind(k2))
                 throw new InvalidDataException("游戏模式备份包含无效注册表类型。");
+            long gseq = 0;
+            if (d.ContainsKey("GlobalSeq") && d["GlobalSeq"] != null) gseq = Convert.ToInt64(d["GlobalSeq"]);
             return new GameModeBackup {
                 SchemaVersion = ver,
+                GlobalSeq = gseq,
                 AutoExisted = (bool)d["AutoExisted"],
                 AutoValue = Convert.ToInt32(d["AutoValue"]),
                 AutoKind = k1,
@@ -147,29 +173,44 @@ namespace MateLite.Core {
             };
         }
 
+        static bool IsSupportedRegIntKind(int kind) {
+            return kind == (int)RegistryValueKind.DWord || kind == (int)RegistryValueKind.QWord;
+        }
+
+        public static GameModeBackup ParseAndValidateGameModeBackup(string rawJson) {
+            var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+            return ValidateGameModeBackupRaw(d);
+        }
+
         public static GameModeBackup SetGameMode(bool enabled, bool recordStandaloneBackup = true) {
             var original = CaptureGameModeState();
-            if (recordStandaloneBackup && !File.Exists(GameModeBackupFile)) {
-                Directory.CreateDirectory(Path.GetDirectoryName(GameModeBackupFile));
-                BackupStore.SameVolumeAtomicReplace(GameModeBackupFile,
-                    new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(original)));
+            if (recordStandaloneBackup) {
+                original.GlobalSeq = BackupStore.NextGlobalSeq();
+                if (!File.Exists(GameModeBackupFile)) {
+                    Directory.CreateDirectory(Path.GetDirectoryName(GameModeBackupFile));
+                    BackupStore.SameVolumeAtomicReplace(GameModeBackupFile,
+                        new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(original)));
+                }
             }
 
             int target = enabled ? 1 : 0;
             bool firstWritten = false;
+            bool secondWritten = false;
             try {
                 using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
                     if (key == null) throw new Exception("无法访问 GameBar 注册表项。");
                     key.SetValue("AutoGameModeEnabled", target, RegistryValueKind.DWord);
                     firstWritten = true;
                     key.SetValue("AllowAutoGameMode", target, RegistryValueKind.DWord);
+                    secondWritten = true;
                 }
                 var after = CaptureGameModeState();
-                if (!after.AutoExisted || after.AutoValue != target || !after.AllowExisted || after.AllowValue != target)
+                if (!after.AutoExisted || after.AutoValue != target || after.AutoKind != (int)RegistryValueKind.DWord ||
+                    !after.AllowExisted || after.AllowValue != target || after.AllowKind != (int)RegistryValueKind.DWord)
                     throw new IOException("游戏模式注册表回读验证不一致。");
                 return original;
             } catch (Exception ex) {
-                if (firstWritten) {
+                if (firstWritten || secondWritten) {
                     try { ApplyGameModeStateVerified(original); }
                     catch (Exception rex) { throw new Exception("写入游戏模式失败且自动回滚失败：" + ex.Message + " / " + rex.Message, ex); }
                 }
@@ -177,12 +218,16 @@ namespace MateLite.Core {
             }
         }
 
+        /// <summary>
+        /// Restores both GameMode values with type+value read-back verification and full 2-value rollback on failure (fixes 中-04).
+        /// </summary>
         public static void ApplyGameModeStateVerified(GameModeBackup snap) {
-            if (snap == null || snap.SchemaVersion != 1)
+            if (snap == null || snap.SchemaVersion != 1 || !IsSupportedRegIntKind(snap.AutoKind) || !IsSupportedRegIntKind(snap.AllowKind))
                 throw new InvalidDataException("游戏模式备份结构无效或版本缺失，已拒绝还原。");
 
             var preRestore = CaptureGameModeState();
             bool firstRestored = false;
+            bool secondRestored = false;
             try {
                 using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
                     if (key == null) throw new Exception("无法打开 GameBar 注册表项进行还原。");
@@ -192,37 +237,54 @@ namespace MateLite.Core {
 
                     if (snap.AllowExisted) key.SetValue("AllowAutoGameMode", snap.AllowValue, (RegistryValueKind)snap.AllowKind);
                     else key.DeleteValue("AllowAutoGameMode", false);
+                    secondRestored = true;
                 }
                 var verify = CaptureGameModeState();
-                if (verify.AutoExisted != snap.AutoExisted || (snap.AutoExisted && verify.AutoValue != snap.AutoValue) ||
-                    verify.AllowExisted != snap.AllowExisted || (snap.AllowExisted && verify.AllowValue != snap.AllowValue)) {
+                if (verify.AutoExisted != snap.AutoExisted || (snap.AutoExisted && (verify.AutoValue != snap.AutoValue || verify.AutoKind != snap.AutoKind)) ||
+                    verify.AllowExisted != snap.AllowExisted || (snap.AllowExisted && (verify.AllowValue != snap.AllowValue || verify.AllowKind != snap.AllowKind))) {
                     throw new IOException("游戏模式注册表还原后回读验证失败。");
                 }
             } catch {
-                if (firstRestored) {
-                    try {
-                        using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
-                            if (key != null) {
+                // 中-04: Roll back BOTH written values in reverse order!
+                try {
+                    using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
+                        if (key != null) {
+                            if (secondRestored) {
+                                if (preRestore.AllowExisted) key.SetValue("AllowAutoGameMode", preRestore.AllowValue, (RegistryValueKind)preRestore.AllowKind);
+                                else key.DeleteValue("AllowAutoGameMode", false);
+                            }
+                            if (firstRestored) {
                                 if (preRestore.AutoExisted) key.SetValue("AutoGameModeEnabled", preRestore.AutoValue, (RegistryValueKind)preRestore.AutoKind);
                                 else key.DeleteValue("AutoGameModeEnabled", false);
                             }
                         }
-                    } catch { }
-                }
+                    }
+                } catch { }
                 throw;
             }
+        }
+
+        public static bool HasStandaloneGameModeBackupNewerThan(long thanGlobalSeq) {
+            if (!File.Exists(GameModeBackupFile)) return false;
+            try {
+                var snap = ParseAndValidateGameModeBackup(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
+                return snap.GlobalSeq > thanGlobalSeq;
+            } catch { return false; }
         }
 
         public static bool RestoreGameModeBackup() {
             if (!File.Exists(GameModeBackupFile)) return false;
             string raw = File.ReadAllText(GameModeBackupFile, Encoding.UTF8);
             var snap = ParseAndValidateGameModeBackup(raw);
+            string blocking = BackupStore.FindNewerActiveUnifiedBatchCovering("gamemode", snap.GlobalSeq);
+            if (!string.IsNullOrEmpty(blocking))
+                throw new InvalidOperationException("检测到更新的统一批次 " + blocking + " 包含游戏模式变更，请先还原该批次。");
             ApplyGameModeStateVerified(snap);
             File.Delete(GameModeBackupFile);
             return true;
         }
 
-        // === Unity VTube Studio Fullscreen / Windowed 720p Registry Management (New in 0.6.4!) ===
+        // === Unity VTube Studio Fullscreen / Windowed 720p Registry Management (Hardened in 0.6.5) ===
 
         public static VtsUnityWindowInfo InspectVtsUnityWindow() {
             var info = new VtsUnityWindowInfo();
@@ -248,94 +310,223 @@ namespace MateLite.Core {
 
         public static VtsWindowBackup CaptureVtsUnityWindowState() {
             var backup = new VtsWindowBackup { SchemaVersion = 1 };
-            try {
-                using (var key = Registry.CurrentUser.OpenSubKey(VtsUnityKey)) {
-                    if (key == null) return backup;
-                    string[] prefixes = {
-                        "Screenmanager Fullscreen mode_h",
-                        "Screenmanager Resolution Width_h",
-                        "Screenmanager Resolution Height_h",
-                        "Screenmanager Resolution Use Native_h"
-                    };
-                    foreach (string name in key.GetValueNames()) {
-                        if (!prefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase))) continue;
-                        object val = key.GetValue(name);
-                        if (val == null) continue;
-                        backup.Entries.Add(new VtsRegEntry {
-                            Name = name,
-                            Existed = true,
-                            Value = Convert.ToInt32(val),
-                            Kind = (int)key.GetValueKind(name)
-                        });
-                    }
+            using (var key = Registry.CurrentUser.OpenSubKey(VtsUnityKey)) {
+                if (key == null) return backup;
+                foreach (string name in key.GetValueNames()) {
+                    if (!IsAllowedVtsWindowValueName(name)) continue;
+                    object val = key.GetValue(name);
+                    if (val == null) continue;
+                    var kind = key.GetValueKind(name);
+                    if (!IsSupportedRegIntKind((int)kind)) continue;
+                    backup.Entries.Add(new VtsRegEntry {
+                        Name = name,
+                        Existed = true,
+                        Value = Convert.ToInt32(val),
+                        Kind = (int)kind
+                    });
                 }
-            } catch { }
+            }
             return backup;
         }
 
         /// <summary>
-        /// Sets Unity VTS PlayerPrefs registry to Windowed (mode=3) 1280x720 with backup & read-back verification.
-        /// Returns true if any registry value was changed.
+        /// Strict raw-JSON validation for VtsWindowBackup (fixes 高-05):
+        /// - Requires SchemaVersion == 1, non-empty Entries (1..4 unique items)
+        /// - Every Name MUST match one of the 4 allowed Unity Screenmanager prefixes (blocks touching arbitrary Unity prefs!)
+        /// - Explicit boolean Existed, supported RegistryValueKind, explicit numeric Value
         /// </summary>
-        public static bool ApplyVtsUnityWindow720p(bool recordStandaloneBackup, out VtsWindowBackup originalBackup) {
+        public static VtsWindowBackup ValidateVtsWindowBackupRaw(Dictionary<string, object> d) {
+            if (d == null) throw new InvalidDataException("VTS Unity 窗口备份不是有效 JSON 对象。");
+            if (!d.ContainsKey("SchemaVersion") || d["SchemaVersion"] == null)
+                throw new InvalidDataException("VTS Unity 窗口备份缺少 SchemaVersion。");
+            int ver = Convert.ToInt32(d["SchemaVersion"]);
+            if (ver != 1) throw new InvalidDataException("不支持的 VTS Unity 窗口备份版本：" + ver);
+            if (!d.ContainsKey("Entries") || !(d["Entries"] is IList))
+                throw new InvalidDataException("VTS Unity 窗口备份缺少 Entries 数组。");
+
+            var rawList = (IList)d["Entries"];
+            if (rawList.Count == 0 || rawList.Count > 4)
+                throw new InvalidDataException("VTS Unity 窗口备份条目数无效：" + rawList.Count);
+
+            var result = new VtsWindowBackup { SchemaVersion = 1 };
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in rawList) {
+                var ed = item as Dictionary<string, object>;
+                if (ed == null) throw new InvalidDataException("VTS Unity 窗口备份包含非对象条目。");
+                foreach (var req in new[] { "Name", "Existed", "Value", "Kind" }) {
+                    if (!ed.ContainsKey(req) || ed[req] == null)
+                        throw new InvalidDataException("VTS Unity 窗口备份条目缺少必填字段：" + req);
+                }
+                string name = ed["Name"] as string;
+                if (!IsAllowedVtsWindowValueName(name))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含非窗口配置键：" + (name ?? "(null)"));
+                if (!seenNames.Add(name))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含重复键名：" + name);
+                if (!(ed["Existed"] is bool))
+                    throw new InvalidDataException("VTS Unity 窗口备份 Existed 类型无效。");
+                bool existed = (bool)ed["Existed"];
+                int kind = Convert.ToInt32(ed["Kind"]);
+                if (existed && !IsSupportedRegIntKind(kind))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含不支持的注册表类型：" + kind);
+                int val = Convert.ToInt32(ed["Value"]);
+                result.Entries.Add(new VtsRegEntry { Name = name, Existed = existed, Value = val, Kind = kind });
+            }
+            return result;
+        }
+
+        public static VtsWindowBackup ParseAndValidateVtsWindowBackup(string rawJson) {
+            var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+            return ValidateVtsWindowBackupRaw(d);
+        }
+
+        static void ValidateVtsWindowBackupStruct(VtsWindowBackup snap) {
+            if (snap == null || snap.SchemaVersion != 1 || snap.Entries == null || snap.Entries.Count == 0 || snap.Entries.Count > 4)
+                throw new InvalidDataException("VTS Unity 窗口备份结构无效或为空。");
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in snap.Entries) {
+                if (e == null || !IsAllowedVtsWindowValueName(e.Name))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含非窗口配置键。");
+                if (!seen.Add(e.Name))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含重复键名：" + e.Name);
+                if (e.Existed && !IsSupportedRegIntKind(e.Kind))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含不支持的注册表类型：" + e.Kind);
+            }
+        }
+
+        public static bool NeedsVtsUnityWindow720p(out int targetW, out int targetH) {
+            targetW = 1280; targetH = 720;
+            var orig = CaptureVtsUnityWindowState();
+            if (orig.Entries.Count == 0) return false;
+            var info = InspectVtsUnityWindow();
+            ComputeTargetVtsWindow720p(info.Width, info.Height, out targetW, out targetH);
+            foreach (var e in orig.Entries) {
+                if (e.Name.StartsWith("Screenmanager Fullscreen mode_h", StringComparison.OrdinalIgnoreCase) && e.Value != 3) return true;
+                if (e.Name.StartsWith("Screenmanager Resolution Width_h", StringComparison.OrdinalIgnoreCase) && e.Value != targetW) return true;
+                if (e.Name.StartsWith("Screenmanager Resolution Height_h", StringComparison.OrdinalIgnoreCase) && e.Value != targetH) return true;
+                if (e.Name.StartsWith("Screenmanager Resolution Use Native_h", StringComparison.OrdinalIgnoreCase) && e.Value != 0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Sets Unity VTS PlayerPrefs registry to Windowed (mode=3) with unified proportional 720p sizing,
+        /// per-entry read-back verification, and full rollback on failure (fixes 中-05 & 高-05).
+        /// </summary>
+        public static bool ApplyVtsUnityWindow720p(out VtsWindowBackup originalBackup, out int appliedW, out int appliedH) {
             originalBackup = CaptureVtsUnityWindowState();
+            appliedW = 1280; appliedH = 720;
             if (originalBackup.Entries.Count == 0) return false;
+
+            var info = InspectVtsUnityWindow();
+            ComputeTargetVtsWindow720p(info.Width, info.Height, out appliedW, out appliedH);
 
             var desired = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             bool anyDiff = false;
             foreach (var e in originalBackup.Entries) {
                 int target = e.Value;
-                if (e.Name.StartsWith("Screenmanager Fullscreen mode_h", StringComparison.OrdinalIgnoreCase)) target = 3; // Windowed
-                else if (e.Name.StartsWith("Screenmanager Resolution Width_h", StringComparison.OrdinalIgnoreCase)) target = Math.Min(e.Value, 1280);
-                else if (e.Name.StartsWith("Screenmanager Resolution Height_h", StringComparison.OrdinalIgnoreCase)) target = Math.Min(e.Value, 720);
+                if (e.Name.StartsWith("Screenmanager Fullscreen mode_h", StringComparison.OrdinalIgnoreCase)) target = 3;
+                else if (e.Name.StartsWith("Screenmanager Resolution Width_h", StringComparison.OrdinalIgnoreCase)) target = appliedW;
+                else if (e.Name.StartsWith("Screenmanager Resolution Height_h", StringComparison.OrdinalIgnoreCase)) target = appliedH;
                 else if (e.Name.StartsWith("Screenmanager Resolution Use Native_h", StringComparison.OrdinalIgnoreCase)) target = 0;
                 desired[e.Name] = target;
                 if (target != e.Value) anyDiff = true;
             }
             if (!anyDiff) return false;
 
-            if (recordStandaloneBackup && !File.Exists(VtsWindowBackupFile)) {
-                Directory.CreateDirectory(Path.GetDirectoryName(VtsWindowBackupFile));
-                BackupStore.SameVolumeAtomicReplace(VtsWindowBackupFile,
-                    new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(originalBackup)));
-            }
-
+            var written = new Stack<VtsRegEntry>();
             try {
                 using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
                     if (key == null) throw new Exception("无法访问 VTube Studio Unity 注册表项。");
+                    foreach (var origEntry in originalBackup.Entries) {
+                        int val = desired[origEntry.Name];
+                        key.SetValue(origEntry.Name, val, RegistryValueKind.DWord);
+                        written.Push(origEntry);
+                    }
+                    // Per-entry read-back verification (value + kind)
                     foreach (var kv in desired) {
-                        key.SetValue(kv.Key, kv.Value, RegistryValueKind.DWord);
+                        object rb = key.GetValue(kv.Key);
+                        if (rb == null || Convert.ToInt32(rb) != kv.Value || key.GetValueKind(kv.Key) != RegistryValueKind.DWord)
+                            throw new IOException("VTS Unity 窗口注册表回读验证不一致：" + kv.Key);
                     }
                 }
-                var verify = InspectVtsUnityWindow();
-                if (verify.FullscreenMode != 3 || verify.Width > 1280 || verify.Height > 720)
-                    throw new IOException("VTS Unity 窗口注册表回读验证失败。");
                 return true;
             } catch {
-                try { RestoreVtsUnityWindowState(originalBackup); } catch { }
+                // Reverse rollback of all written entries
+                try {
+                    using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
+                        if (key != null) {
+                            while (written.Count > 0) {
+                                var prev = written.Pop();
+                                if (prev.Existed) key.SetValue(prev.Name, prev.Value, (RegistryValueKind)prev.Kind);
+                                else key.DeleteValue(prev.Name, false);
+                            }
+                        }
+                    }
+                } catch { }
                 throw;
             }
         }
 
+        /// <summary>
+        /// Strict, verified, transactional restore of VTS Unity window registry entries (fixes 高-05).
+        /// </summary>
         public static void RestoreVtsUnityWindowState(VtsWindowBackup snap) {
-            if (snap == null || snap.SchemaVersion != 1 || snap.Entries == null)
-                throw new InvalidDataException("VTS Unity 窗口备份结构无效。");
-            using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
-                if (key == null) throw new Exception("无法打开 VTS Unity 注册表项进行还原。");
-                foreach (var e in snap.Entries) {
-                    if (string.IsNullOrEmpty(e.Name)) continue;
-                    if (e.Existed) key.SetValue(e.Name, e.Value, (RegistryValueKind)e.Kind);
-                    else key.DeleteValue(e.Name, false);
+            ValidateVtsWindowBackupStruct(snap);
+            var preMap = new Dictionary<string, VtsRegEntry>(StringComparer.OrdinalIgnoreCase);
+            using (var key = Registry.CurrentUser.OpenSubKey(VtsUnityKey)) {
+                if (key != null) {
+                    foreach (var e in snap.Entries) {
+                        object cur = key.GetValue(e.Name);
+                        if (cur != null) {
+                            preMap[e.Name] = new VtsRegEntry {
+                                Name = e.Name, Existed = true,
+                                Value = Convert.ToInt32(cur), Kind = (int)key.GetValueKind(e.Name)
+                            };
+                        } else {
+                            preMap[e.Name] = new VtsRegEntry { Name = e.Name, Existed = false };
+                        }
+                    }
                 }
             }
-        }
 
-        public static bool RestoreVtsUnityWindowBackup() {
-            if (!File.Exists(VtsWindowBackupFile)) return false;
-            var snap = new JavaScriptSerializer().Deserialize<VtsWindowBackup>(File.ReadAllText(VtsWindowBackupFile, Encoding.UTF8));
-            RestoreVtsUnityWindowState(snap);
-            File.Delete(VtsWindowBackupFile);
-            return true;
+            var applied = new Stack<string>();
+            try {
+                using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
+                    if (key == null) throw new Exception("无法打开 VTS Unity 注册表项进行还原。");
+                    foreach (var e in snap.Entries) {
+                        if (e.Existed) key.SetValue(e.Name, e.Value, (RegistryValueKind)e.Kind);
+                        else key.DeleteValue(e.Name, false);
+                        applied.Push(e.Name);
+                    }
+                    // Read-back verification of existence, value, and kind for every restored entry
+                    foreach (var e in snap.Entries) {
+                        object rb = key.GetValue(e.Name);
+                        if (e.Existed) {
+                            if (rb == null || Convert.ToInt32(rb) != e.Value || (int)key.GetValueKind(e.Name) != e.Kind)
+                                throw new IOException("VTS Unity 注册表还原后回读不一致：" + e.Name);
+                        } else if (rb != null) {
+                            throw new IOException("VTS Unity 注册表删除后仍存在：" + e.Name);
+                        }
+                    }
+                }
+            } catch {
+                // Reverse rollback to pre-restore snapshot
+                try {
+                    using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
+                        if (key != null) {
+                            while (applied.Count > 0) {
+                                string name = applied.Pop();
+                                VtsRegEntry pre;
+                                if (preMap.TryGetValue(name, out pre)) {
+                                    if (pre.Existed) key.SetValue(pre.Name, pre.Value, (RegistryValueKind)pre.Kind);
+                                    else key.DeleteValue(pre.Name, false);
+                                }
+                            }
+                        }
+                    }
+                } catch { }
+                throw;
+            }
         }
 
         static string ReadHags() {
@@ -389,6 +580,27 @@ namespace MateLite.Core {
             return "未知";
         }
 
+        /// <summary>
+        /// Parses OBS Video FPS for all 3 modes: FPSType=0 (FPSCommon), FPSType=1 (FPSInt), FPSType=2 (FPSNum/FPSDen) (fixes 低-04).
+        /// </summary>
+        public static string ParseObsFpsFromIni(string rawIni) {
+            string fpsType = ReadIniSectionKey(rawIni, "Video", "FPSType");
+            if (fpsType == "1") {
+                string val = ReadIniSectionKey(rawIni, "Video", "FPSInt");
+                return string.IsNullOrEmpty(val) ? "" : val;
+            }
+            if (fpsType == "2") {
+                int num, den;
+                if (int.TryParse(ReadIniSectionKey(rawIni, "Video", "FPSNum"), out num) &&
+                    int.TryParse(ReadIniSectionKey(rawIni, "Video", "FPSDen"), out den) &&
+                    num > 0 && den > 0) {
+                    return string.Format("{0:F2} ({1}/{2})", (double)num / den, num, den);
+                }
+                return "";
+            }
+            return ReadIniSectionKey(rawIni, "Video", "FPSCommon");
+        }
+
         static string ReadObsBaseline() {
             try {
                 string profRoot = Path.Combine(AppPaths.ObsAppData, @"basic\profiles");
@@ -414,8 +626,7 @@ namespace MateLite.Core {
                 string raw = File.ReadAllText(ini, Encoding.UTF8);
                 string profName = Path.GetFileName(activeDir);
                 string cx = ReadIniSectionKey(raw, "Video", "OutputCX"), cy = ReadIniSectionKey(raw, "Video", "OutputCY");
-                string fpsType = ReadIniSectionKey(raw, "Video", "FPSType");
-                string fps = fpsType == "1" ? ReadIniSectionKey(raw, "Video", "FPSInt") : ReadIniSectionKey(raw, "Video", "FPSCommon");
+                string fps = ParseObsFpsFromIni(raw);
                 string outMode = ReadIniSectionKey(raw, "Output", "Mode");
                 bool simple = string.IsNullOrEmpty(outMode) || string.Equals(outMode, "Simple", StringComparison.OrdinalIgnoreCase);
                 string enc = simple ? ReadIniSectionKey(raw, "SimpleOutput", "StreamEncoder") : ReadIniSectionKey(raw, "AdvOut", "Encoder");

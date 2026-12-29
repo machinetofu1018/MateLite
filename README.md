@@ -1,6 +1,6 @@
-# 伴侣轻跑 · MateLite 0.6.4 预览版
+# 伴侣轻跑 · MateLite 0.6.5 预览版
 
-![版本](https://img.shields.io/badge/preview-0.6.4-38bdf8) ![平台](https://img.shields.io/badge/Windows-x64-0078d4) ![技术栈](https://img.shields.io/badge/C%23-WPF-6366f1) ![协议](https://img.shields.io/badge/license-MIT-10b981)
+![版本](https://img.shields.io/badge/preview-0.6.5-38bdf8) ![平台](https://img.shields.io/badge/Windows-x64-0078d4) ![技术栈](https://img.shields.io/badge/C%23-WPF-6366f1) ![协议](https://img.shields.io/badge/license-MIT-10b981)
 
 **伴侣轻跑（MateLite 0.6 预览版）** 是一款面向抖音游戏主播与 Live2D 主播的轻量开源 Windows 性能优化工具。  
 针对抖音无法直接使用 OBS 推流、而官方「抖音直播伴侣」因 Electron 多进程空转、常驻特效合成、高复杂度 NVENC 预设以及 VTS/面捕争抢核心与显卡导致的掉帧卡顿问题，MateLite 0.6 从**硬件核心隔离、伴侣编码/合成瘦身、Live2D 全链路降载、系统调度体检**四个维度真正释放电脑性能，让直播伴侣更接近 OBS 的流畅手感。
@@ -18,16 +18,17 @@
 
 ---
 
-## 核心功能（极简 3 页）
+## 核心功能（默认极简零监控模式 + 按需调试评测）
 
-### 1. 实时监控与核心隔离（矢量图表 + 拓扑热力视图）
-- **实时双曲线面积图 + KPI 迷你曲线**：直观呈现最近 60 秒直播链路 CPU 与 GPU 3D 走势。
-- **可视化 CPU 核心拓扑格**：自动识别 Intel 混合大小核（隔离至 E-Core）或 AMD 多核单/双 CCD（如 5800X3D 自动隔离至末 2 颗物理核，将前 6 核与 3D V-Cache 干净留给游戏），以物理核卡片实时展示游戏独占区与后台隔离区。
-- **Win32 CPU Sets 软隔离 + Job Object 硬限速**：仅对伴侣 Electron 渲染进程施加 **15% CPU 硬上限** 与核心隔离，并可选隔离 VTS 与 NVIDIA 面捕；**严密保护 `MediaSDK_Server`（编码合成）、`RemoteAudioHost`（音频）与游戏进程**，绝不导致推流掉帧。
-- **组件耗时比例进度条**：按伴侣界面、采集合成、VTube Studio、NVIDIA 面捕、OBS、游戏分列实时 CPU / GPU 3D 进度条与内存，一眼定位瓶颈。
-- **安全启动编排**：一键按验证稳定的顺序启动 VTS → 抖音直播伴侣，避免共享纹理透明失效。
+### 1. 轻跑控制台（默认关闭监控轮询，零后台开销）
+- **默认极致低占用模式**：日常开播时彻底关闭实时曲线、PDH GPU 计数器轮询与 NVML 采样，隐藏「60 秒收益验证」与耗时拆解表，让伴侣轻跑自身占用趋近于 0%。
+- **按需开启「调试与评测模式」**：在侧边栏底部打开开关后，才会惰性启动遥测引擎，展示实时双曲线面积图、KPI 迷你曲线、组件耗时拆解与「60 秒收益验证」；关闭后立即停止轮询并释放句柄。
+- **可视化 CPU 核心拓扑格**：自动识别 Intel 混合大小核（隔离至 E-Core）或 AMD 多核单/双 CCD（如 5800X3D 自动隔离至末 2 颗物理核），以物理核卡片实时展示优先核与隔离区。
+- **Win32 CPU Sets 软隔离 + Job Object 硬限速**：仅对伴侣 Electron 渲染进程施加 **15% CPU 硬上限** 与核心隔离，并可选隔离 VTS 与 NVIDIA 面捕；**严密保护 `MediaSDK_Server`（编码合成）、`RemoteAudioHost`（音频）与游戏进程**。
+- **安全启动编排**：一键按验证稳定的顺序启动窗口化 720p VTS → 抖音直播伴侣。
 
-### 2. 核心优化配置（现代拨动开关 + 字节级原备份）
+### 2. 核心优化配置（01–04 顶部分页标签 + 字节级可逆快照）
+- 顶部横向分段标签直接切换 **`01 核心隔离与限速` / `02 抖音伴侣瘦身` / `03 VTube Studio` / `04 系统调优`**，告别长列表滑动。
 - **抖音直播伴侣瘦身（跨版本动态识别，不再写死版本号）**：
   - 将 NVENC 预设从 `p6` 调整为 `p4` 并关闭 `lookAhead` / `psychoVisualTuning`，把编码负载留在空闲的独立 NVENC 硅片，减少与游戏争抢 3D/CUDA 算力；
   - 停用常驻特效合成器（`useEffectComposer`）与飞行礼物引擎（`useLynxFlyMicGift`）；

@@ -22,6 +22,7 @@ namespace MateLite.UI {
         ContentControl chartHost;
         bool gameMode = false;
         CancellationTokenSource cts;
+        public bool IsRunning { get { return cts != null; } }
         List<BenchSummary> history = new List<BenchSummary>();
         bool bindingHistory;
 
@@ -263,6 +264,12 @@ namespace MateLite.UI {
                             rtss.ResetCursor();
                             continue;
                         }
+                        // 中-11: Re-establish CPU/GPU baseline AND advance RTSS cursor AFTER warmup completes so warmup never leaks into slice 1!
+                        meter.ResetBaselines();
+                        meter.Sample(gameProc, live2d);
+                        rtss.ResetCursor();
+                        int postWarmDrop = 0;
+                        if (needGameFg) rtss.PollInto(null, ref postWarmDrop);
                         baselineReady = true;
                         continue;
                     }
@@ -306,12 +313,24 @@ namespace MateLite.UI {
 
                     double dt = snap.ElapsedDeltaSeconds;
                     if (dt > 0.2 && dt < 10.0) {
-                        // 低-01: Clamp final slice weight to target 60s window
-                        double clampedWeight = Math.Min(dt, Math.Max(0.01, 60.0 - validSec));
+                        // 中-11: Clamp final slice weight AND trim trailing RTSS frames consistently to the exact remaining window
+                        double remainingTarget = 60.0 - validSec;
+                        if (remainingTarget <= 0.001) break;
+                        double clampedWeight = Math.Min(dt, remainingTarget);
                         bool isoEff = host.IsIsolationEffectivelyActive;
                         if (host.IsIsolationRunning) isoStartedAny = true;
                         samples.Add(new WeightedSample { WeightSec = clampedWeight, Snap = snap, IsolationEffectivelyActive = isoEff });
-                        committedFrames.AddRange(sliceFrames);
+                        if (clampedWeight < dt && sliceFrames.Count > 0) {
+                            double budgetMs = clampedWeight * 1000.0;
+                            double accMs = 0;
+                            foreach (double fms in sliceFrames) {
+                                if (accMs + fms > budgetMs && accMs > 0) break;
+                                committedFrames.Add(fms);
+                                accMs += fms;
+                            }
+                        } else {
+                            committedFrames.AddRange(sliceFrames);
+                        }
                         committedDropped += sliceDropped;
                         validSec += clampedWeight;
                     }

@@ -30,19 +30,23 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// Hardened VTube Studio optimizer (fixes M-R13, M-R14, H-R07, H-R08, H-R09).
-    /// - Strict explicit settings array whitelist (no loose EndsWith("Settings")).
-    /// - Webcam downscale checks BOTH width >= targetW and height >= targetH (never enlarges either axis!).
-    /// - LowerVtsTrackingQuality is an independent explicit switch.
+    /// Hardened VTube Studio optimizer (0.6.5):
+    /// - Enforces strict (ArraySection, Key, ValueType) mapping (fixes 中-06).
+    /// - Unifies vts_config.json + Unity Registry inside ONE coordinated transaction (fixes 高-04).
+    /// - Shares proportional 720p sizing with SystemTuner & SafeLaunch (fixes 中-05).
     /// </summary>
     public static class VtsOptimizer {
         public const string Scope = "vts";
         static readonly string[] AllowedWebcamResolutions = { "1280 x 720", "640 x 480" };
 
-        // Official VTube Studio vts_config.json typed setting array sections (verified on live config)
         static readonly HashSet<string> KnownSettingArrays = new HashSet<string>(StringComparer.Ordinal) {
             "StringData", "IntData", "FloatData", "BoolData"
         };
+
+        sealed class IndexedEntry {
+            public string ArrayName;
+            public Dictionary<string, object> Entry;
+        }
 
         public static bool IsVtsRunning() {
             return AppPaths.IsProcessRunning("VTube Studio", "ExpressionApp");
@@ -52,11 +56,11 @@ namespace MateLite.Core {
             return new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
         }
 
-        static Dictionary<string, List<Dictionary<string, object>>> IndexEntries(Dictionary<string, object> root) {
-            var map = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.Ordinal);
+        static Dictionary<string, List<IndexedEntry>> IndexEntries(Dictionary<string, object> root) {
+            var map = new Dictionary<string, List<IndexedEntry>>(StringComparer.Ordinal);
             if (root == null) return map;
             foreach (var kv in root) {
-                if (!KnownSettingArrays.Contains(kv.Key)) continue; // M-R13: strict whitelist only
+                if (!KnownSettingArrays.Contains(kv.Key)) continue;
                 var list = kv.Value as IList;
                 if (list == null) continue;
                 foreach (var item in list) {
@@ -64,18 +68,20 @@ namespace MateLite.Core {
                     if (entry == null || !entry.ContainsKey("Key") || !entry.ContainsKey("Value")) continue;
                     string key = entry["Key"] as string;
                     if (string.IsNullOrEmpty(key)) continue;
-                    List<Dictionary<string, object>> bucket;
-                    if (!map.TryGetValue(key, out bucket)) { bucket = new List<Dictionary<string, object>>(); map[key] = bucket; }
-                    bucket.Add(entry);
+                    List<IndexedEntry> bucket;
+                    if (!map.TryGetValue(key, out bucket)) { bucket = new List<IndexedEntry>(); map[key] = bucket; }
+                    bucket.Add(new IndexedEntry { ArrayName = kv.Key, Entry = entry });
                 }
             }
             return map;
         }
 
-        static Dictionary<string, object> GetUniqueEntry(Dictionary<string, List<Dictionary<string, object>>> index, string key) {
-            List<Dictionary<string, object>> bucket;
+        // 中-06: Require BOTH global key uniqueness across known arrays AND exact expected section array!
+        static Dictionary<string, object> GetUniqueTypedEntry(Dictionary<string, List<IndexedEntry>> index, string expectedArray, string key) {
+            List<IndexedEntry> bucket;
             if (!index.TryGetValue(key, out bucket) || bucket.Count != 1) return null;
-            return bucket[0];
+            if (!string.Equals(bucket[0].ArrayName, expectedArray, StringComparison.Ordinal)) return null;
+            return bucket[0].Entry;
         }
 
         static bool TryParseResolution(string res, out int w, out int h) {
@@ -153,16 +159,15 @@ namespace MateLite.Core {
             bool dirty = false;
 
             if (cfg.DisableVtsGpuPriority) {
-                var e = GetUniqueEntry(idx, "Config_SetGPUPriority");
+                var e = GetUniqueTypedEntry(idx, "BoolData", "Config_SetGPUPriority");
                 if (e != null && e["Value"] is bool && (bool)e["Value"]) {
                     e["Value"] = false; dirty = true; changes.Add("关闭 VTS 高 GPU 优先级");
                 }
             }
 
-            // M-R14: Check BOTH width >= targetW AND height >= targetH (and strictly larger area using long) so portrait 960x1080 is never widened!
             if (cfg.DownscaleVtsWebcam) {
                 string targetRes = AllowedWebcamResolutions.Contains(cfg.TargetWebcamRes) ? cfg.TargetWebcamRes : "1280 x 720";
-                var resEntry = GetUniqueEntry(idx, "Config_Webcam_Resolution");
+                var resEntry = GetUniqueTypedEntry(idx, "StringData", "Config_Webcam_Resolution");
                 int cw, ch, tw, th;
                 if (resEntry != null && resEntry["Value"] is string &&
                     TryParseResolution((string)resEntry["Value"], out cw, out ch) &&
@@ -175,17 +180,16 @@ namespace MateLite.Core {
                 }
             }
 
-            // M-R14: Tracking quality is now its own independent explicit switch
             if (cfg.LowerVtsTrackingQuality) {
-                var qEntry = GetUniqueEntry(idx, "Config_Webcam_Tracking_Quality");
+                var qEntry = GetUniqueTypedEntry(idx, "StringData", "Config_Webcam_Tracking_Quality");
                 if (qEntry != null && qEntry["Value"] is string && (string)qEntry["Value"] == "Level_6") {
                     qEntry["Value"] = "Level_4"; dirty = true; changes.Add("追踪档位 Level_6→Level_4");
                 }
             }
 
             if (cfg.LimitVtsWindow720p) {
-                var ex = GetUniqueEntry(idx, "Config_SetWindowResX");
-                var ey = GetUniqueEntry(idx, "Config_SetWindowResY");
+                var ex = GetUniqueTypedEntry(idx, "IntData", "Config_SetWindowResX");
+                var ey = GetUniqueTypedEntry(idx, "IntData", "Config_SetWindowResY");
                 int wx, wy, nw, nh;
                 if (ex != null && ey != null && TryExactInt(ex["Value"], out wx) && TryExactInt(ey["Value"], out wy) &&
                     ComputeDownscaledWindow(wx, wy, 1280, 720, out nw, out nh)) {
@@ -195,8 +199,8 @@ namespace MateLite.Core {
             }
 
             if (cfg.DisableUnusedVtsMicRecord) {
-                var useMic = GetUniqueEntry(idx, "Config_UseMicrophone");
-                var recMic = GetUniqueEntry(idx, "Config_RecordMicrophone");
+                var useMic = GetUniqueTypedEntry(idx, "BoolData", "Config_UseMicrophone");
+                var recMic = GetUniqueTypedEntry(idx, "BoolData", "Config_RecordMicrophone");
                 if (useMic != null && recMic != null && useMic["Value"] is bool && recMic["Value"] is bool &&
                     !(bool)useMic["Value"] && (bool)recMic["Value"]) {
                     recMic["Value"] = false; dirty = true; changes.Add("关闭闲置麦克风录音");
@@ -205,8 +209,8 @@ namespace MateLite.Core {
 
             if (cfg.CompressVtsMask64) {
                 int used = ReadMaxUsedMasks(sa);
-                var emRes = GetUniqueEntry(idx, "Config_Live2DMaskTextureResolution");
-                var emCnt = GetUniqueEntry(idx, "Config_Live2DMaskCount");
+                var emRes = GetUniqueTypedEntry(idx, "IntData", "Config_Live2DMaskTextureResolution");
+                var emCnt = GetUniqueTypedEntry(idx, "IntData", "Config_Live2DMaskCount");
                 int mr, mc;
                 if (used >= 1 && used <= 64 && emRes != null && emCnt != null &&
                     TryExactInt(emRes["Value"], out mr) && TryExactInt(emCnt["Value"], out mc) &&
@@ -217,7 +221,7 @@ namespace MateLite.Core {
             }
 
             if (cfg.ManageVtsSpout) {
-                var sp = GetUniqueEntry(idx, "Config_Spout_On");
+                var sp = GetUniqueTypedEntry(idx, "BoolData", "Config_Spout_On");
                 if (sp != null && sp["Value"] is bool && (bool)sp["Value"] != cfg.EnableVtsSpout) {
                     sp["Value"] = cfg.EnableVtsSpout; dirty = true;
                     changes.Add(cfg.EnableVtsSpout ? "开启 Spout2 直通输出" : "关闭 Spout2 输出");
@@ -234,6 +238,9 @@ namespace MateLite.Core {
             return planned;
         }
 
+        /// <summary>
+        /// Coordinated VTS standalone apply: JSON + Unity Window Registry committed & rolled back in ONE transaction (fixes 高-04).
+        /// </summary>
         public static string Apply(AppConfig cfg, string customStreamingAssets = null, bool skipProcessCheck = false) {
             if (!skipProcessCheck && IsVtsRunning())
                 throw new Exception("请先完全退出 VTube Studio（含面捕进程），再应用 Live2D 配置。");
@@ -242,18 +249,24 @@ namespace MateLite.Core {
             var planned = PlanWrites(cfg, sa, out changes);
 
             bool isRealVts = string.IsNullOrEmpty(customStreamingAssets);
-            bool regChanged = false;
-            if (isRealVts && cfg.LimitVtsWindow720p) {
-                VtsWindowBackup origWin;
-                if (SystemTuner.ApplyVtsUnityWindow720p(true, out origWin)) {
-                    regChanged = true;
-                    changes.Add("Unity 窗口模式→窗口化 1280×720");
-                }
+            int targetW = 1280, targetH = 720;
+            bool needReg = isRealVts && cfg.LimitVtsWindow720p && SystemTuner.NeedsVtsUnityWindow720p(out targetW, out targetH);
+            if (planned.Count == 0 && !needReg)
+                return "VTube Studio 已处于目标状态（或缺少日志未改遮罩），无需重复写入。";
+
+            VtsWindowBackup preCaptured = needReg ? SystemTuner.CaptureVtsUnityWindowState() : null;
+            Func<VtsWindowBackup> regAction = null;
+            if (needReg) {
+                regAction = () => {
+                    VtsWindowBackup orig;
+                    int aw, ah;
+                    SystemTuner.ApplyVtsUnityWindow720p(out orig, out aw, out ah);
+                    changes.Add(string.Format("Unity 窗口化 {0}×{1}", aw, ah));
+                    return orig;
+                };
             }
 
-            if (planned.Count == 0 && !regChanged)
-                return "VTube Studio 已处于目标状态（或缺少日志未改遮罩），无需重复写入。";
-            if (planned.Count > 0) BackupStore.CommitBatch(Scope, sa, planned);
+            BackupStore.CommitBatch(Scope, sa, planned, "", null, 0, regAction, preCaptured);
             return "已应用 VTS 配置：" + string.Join(" · ", changes);
         }
 
@@ -262,12 +275,12 @@ namespace MateLite.Core {
                 throw new Exception("请先完全退出 VTube Studio，再执行配置还原。");
             string sa = customStreamingAssets ?? AppPaths.FindVtsStreamingAssets();
             if (string.IsNullOrEmpty(sa)) throw new Exception("未检测到 VTube Studio 安装目录。");
-            int n = BackupStore.RestoreLatestSnapshot(Scope, sa);
-            bool regRestored = string.IsNullOrEmpty(customStreamingAssets) && SystemTuner.RestoreVtsUnityWindowBackup();
-            if (n == 0 && !regRestored) return "没有可还原的 VTS 独立操作快照。";
+            var res = BackupStore.RestoreLatestSnapshot(Scope, sa);
+            if (res.Status == TxRestoreStatus.NeverStarted || (res.FilesRestored == 0 && !res.VtsWindowRestored))
+                return "没有可还原的 VTS 独立操作快照。";
             var parts = new List<string>();
-            if (n > 0) parts.Add("vts_config.json");
-            if (regRestored) parts.Add("Unity 窗口注册表");
+            if (res.FilesRestored > 0) parts.Add("vts_config.json");
+            if (res.VtsWindowRestored) parts.Add("Unity 窗口注册表");
             return "已还原 VTS 配置：" + string.Join(" · ", parts);
         }
 
@@ -291,15 +304,13 @@ namespace MateLite.Core {
         }
 
         static string ReadText(string path) { return new UTF8Encoding(false, true).GetString(File.ReadAllBytes(path)).TrimStart('\ufeff'); }
-        static string GetStr(Dictionary<string, List<Dictionary<string, object>>> idx, string key) { var e = GetUniqueEntry(idx, key); return e != null ? e["Value"] as string : null; }
-        static int GetExactInt(Dictionary<string, List<Dictionary<string, object>>> idx, string key, int def) { var e = GetUniqueEntry(idx, key); int val; return e != null && TryExactInt(e["Value"], out val) ? val : def; }
-        static bool? GetBool(Dictionary<string, List<Dictionary<string, object>>> idx, string key) { var e = GetUniqueEntry(idx, key); return e != null && e["Value"] is bool ? (bool?)e["Value"] : null; }
+        static string GetStr(Dictionary<string, List<IndexedEntry>> idx, string key) { var e = GetUniqueTypedEntry(idx, "StringData", key); return e != null ? e["Value"] as string : null; }
+        static int GetExactInt(Dictionary<string, List<IndexedEntry>> idx, string key, int def) { var e = GetUniqueTypedEntry(idx, "IntData", key); int val; return e != null && TryExactInt(e["Value"], out val) ? val : def; }
+        static bool? GetBool(Dictionary<string, List<IndexedEntry>> idx, string key) { var e = GetUniqueTypedEntry(idx, "BoolData", key); return e != null && e["Value"] is bool ? (bool?)e["Value"] : null; }
     }
 
     /// <summary>
-    /// Pre-written, idempotent-retry unified batch coordinator (fixes H-R07, H-R08, H-R09).
-    /// Writes UnifiedBatchManifest (including original GameMode registry state) BEFORE touching ANY component!
-    /// Persists per-subtask restoration progress so partial failures converge cleanly on retry.
+    /// Pre-written unified batch coordinator with per-subtask stages, raw-JSON backup validation, and bidirectional GlobalSeq ordering (0.6.5).
     /// </summary>
     public static class BatchOptimizer {
         public static string ApplyAll(AppConfig cfg) {
@@ -318,42 +329,55 @@ namespace MateLite.Core {
 
             bool gmKnown;
             bool needGameMode = SystemTuner.ReadGameMode(out gmKnown) == false && gmKnown;
-            bool needVtsWindow = wantVts && cfg.LimitVtsWindow720p &&
-                SystemTuner.InspectVtsUnityWindow().Found &&
-                (SystemTuner.InspectVtsUnityWindow().FullscreenMode != 3 || SystemTuner.InspectVtsUnityWindow().Width > 1280 || SystemTuner.InspectVtsUnityWindow().Height > 720);
+            int targetW, targetH;
+            bool needVtsWindow = wantVts && cfg.LimitVtsWindow720p && SystemTuner.NeedsVtsUnityWindow720p(out targetW, out targetH);
 
             if (mateWrites.Count == 0 && vtsWrites.Count == 0 && !needGameMode && !needVtsWindow)
                 return "所有配置均已处于目标状态，无需写入。";
 
-            // 高-01: Pre-allocate ALL sub-transaction IDs BEFORE touching ANY file or registry key!
+            long batchGlobalSeq = BackupStore.NextGlobalSeq();
             string preMateTx = mateWrites.Count > 0 ? BackupStore.AllocateTxId(MateOptimizer.Scope) : "";
             string preVtsTx = vtsWrites.Count > 0 ? BackupStore.AllocateTxId(VtsOptimizer.Scope) : "";
+
             var batch = new UnifiedBatchManifest {
+                SchemaVersion = 2,
+                GlobalSeq = batchGlobalSeq,
                 MateSourceRoot = Path.GetFullPath(curMateRoot),
                 MateTxId = preMateTx,
+                MateStage = mateWrites.Count > 0 ? "planned" : "none",
                 VtsSourceRoot = string.IsNullOrEmpty(curVtsSa) ? "" : Path.GetFullPath(curVtsSa),
                 VtsTxId = preVtsTx,
+                VtsStage = vtsWrites.Count > 0 ? "planned" : "none",
+                GameModeStage = "none",
                 GameModeOriginal = needGameMode ? SystemTuner.CaptureGameModeState() : null,
+                VtsWindowStage = "none",
                 VtsWindowOriginal = needVtsWindow ? SystemTuner.CaptureVtsUnityWindowState() : null
             };
             string batchFile = BackupStore.CreatePreparingUnifiedBatch(batch);
 
             try {
                 if (mateWrites.Count > 0) {
-                    BackupStore.CommitBatch(MateOptimizer.Scope, curMateRoot, mateWrites, batch.BatchId, preMateTx);
+                    BackupStore.CommitBatch(MateOptimizer.Scope, curMateRoot, mateWrites, batch.BatchId, preMateTx, batchGlobalSeq);
+                    batch.MateStage = "committed";
+                    BackupStore.UpdateUnifiedBatch(batchFile, batch);
                 }
                 if (vtsWrites.Count > 0) {
-                    BackupStore.CommitBatch(VtsOptimizer.Scope, curVtsSa, vtsWrites, batch.BatchId, preVtsTx);
+                    BackupStore.CommitBatch(VtsOptimizer.Scope, curVtsSa, vtsWrites, batch.BatchId, preVtsTx, batchGlobalSeq);
+                    batch.VtsStage = "committed";
+                    BackupStore.UpdateUnifiedBatch(batchFile, batch);
                 }
                 if (needVtsWindow) {
                     batch.VtsWindowChanged = true;
+                    batch.VtsWindowStage = "applied";
                     BackupStore.UpdateUnifiedBatch(batchFile, batch);
                     VtsWindowBackup unused;
-                    SystemTuner.ApplyVtsUnityWindow720p(false, out unused);
-                    vtsNotes.Add("Unity 窗口化 1280×720");
+                    int aw, ah;
+                    SystemTuner.ApplyVtsUnityWindow720p(out unused, out aw, out ah);
+                    vtsNotes.Add(string.Format("Unity 窗口化 {0}×{1}", aw, ah));
                 }
                 if (needGameMode) {
                     batch.GameModeChanged = true;
+                    batch.GameModeStage = "applied";
                     BackupStore.UpdateUnifiedBatch(batchFile, batch);
                     SystemTuner.SetGameMode(true, false);
                 }
@@ -362,22 +386,31 @@ namespace MateLite.Core {
             } catch (Exception ex) {
                 var rbErrors = new List<string>();
                 if (batch.GameModeChanged && batch.GameModeOriginal != null) {
-                    try { SystemTuner.ApplyGameModeStateVerified(batch.GameModeOriginal); batch.GameModeRestored = true; }
+                    try { SystemTuner.ApplyGameModeStateVerified(batch.GameModeOriginal); batch.GameModeRestored = true; batch.GameModeStage = "restored"; }
                     catch (Exception rex) { rbErrors.Add("游戏模式回滚失败(" + rex.Message + ")"); }
                 }
                 if (batch.VtsWindowChanged && batch.VtsWindowOriginal != null) {
-                    try { SystemTuner.RestoreVtsUnityWindowState(batch.VtsWindowOriginal); batch.VtsWindowRestored = true; }
+                    try { SystemTuner.RestoreVtsUnityWindowState(batch.VtsWindowOriginal); batch.VtsWindowRestored = true; batch.VtsWindowStage = "restored"; }
                     catch (Exception rex) { rbErrors.Add("VTS 窗口注册表回滚失败(" + rex.Message + ")"); }
                 }
-                if (!string.IsNullOrEmpty(batch.VtsTxId)) {
-                    try { BackupStore.RestoreByTxId(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId); batch.VtsRestored = true; }
-                    catch (FileNotFoundException) { batch.VtsRestored = true; }
-                    catch (Exception rex) { rbErrors.Add("VTS 回滚失败(" + rex.Message + ")"); }
+                // 高-02: Use RestoreByTxIdDetailed — NEVER treat missing snapshot file inside an existing txDir as restored!
+                if (!string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored) {
+                    var res = BackupStore.RestoreByTxIdDetailed(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId, batch.BatchId);
+                    if (res.Status == TxRestoreStatus.Restored || res.Status == TxRestoreStatus.AlreadyRestored ||
+                        (res.Status == TxRestoreStatus.NeverStarted && batch.VtsStage == "planned")) {
+                        batch.VtsRestored = true; batch.VtsStage = "restored";
+                    } else {
+                        rbErrors.Add("VTS 回滚失败(" + res.Message + ")");
+                    }
                 }
-                if (!string.IsNullOrEmpty(batch.MateTxId)) {
-                    try { BackupStore.RestoreByTxId(MateOptimizer.Scope, curMateRoot, batch.MateTxId); batch.MateRestored = true; }
-                    catch (FileNotFoundException) { batch.MateRestored = true; }
-                    catch (Exception rex) { rbErrors.Add("伴侣回滚失败(" + rex.Message + ")"); }
+                if (!string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored) {
+                    var res = BackupStore.RestoreByTxIdDetailed(MateOptimizer.Scope, curMateRoot, batch.MateTxId, batch.BatchId);
+                    if (res.Status == TxRestoreStatus.Restored || res.Status == TxRestoreStatus.AlreadyRestored ||
+                        (res.Status == TxRestoreStatus.NeverStarted && batch.MateStage == "planned")) {
+                        batch.MateRestored = true; batch.MateStage = "restored";
+                    } else {
+                        rbErrors.Add("伴侣回滚失败(" + res.Message + ")");
+                    }
                 }
                 batch.State = rbErrors.Count == 0 ? "restored" : "restoring";
                 try { BackupStore.UpdateUnifiedBatch(batchFile, batch); } catch { }
@@ -399,26 +432,49 @@ namespace MateLite.Core {
             string curVtsSa = AppPaths.FindVtsStreamingAssets();
 
             string batchFile;
-            var batch = BackupStore.LoadLatestActionableUnifiedBatch(out batchFile);
+            Dictionary<string, object> rawBatchDict;
+            var batch = BackupStore.LoadLatestActionableUnifiedBatch(out batchFile, out rawBatchDict);
             if (batch != null) {
-                // 高-04: Refuse clobbering newer standalone optimizations applied AFTER this unified batch!
+                // 高-09: Bidirectional GlobalSeq guard against any newer standalone operation
                 if (!string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored &&
-                    BackupStore.HasNewerStandaloneSnapshotThan(MateOptimizer.Scope, curMateRoot, BackupStore.GetSnapshotSequence(MateOptimizer.Scope, batch.MateTxId)))
-                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过伴侣优化，请先在 02 卡片还原最新独立快照。");
-                if (!string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored && !string.IsNullOrEmpty(curVtsSa) &&
-                    BackupStore.HasNewerStandaloneSnapshotThan(VtsOptimizer.Scope, curVtsSa, BackupStore.GetSnapshotSequence(VtsOptimizer.Scope, batch.VtsTxId)))
-                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过 VTS 优化，请先在 03 卡片还原最新独立快照。");
+                    BackupStore.HasNewerStandaloneSnapshotThanGlobal(MateOptimizer.Scope, curMateRoot, batch.GlobalSeq))
+                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过伴侣优化，请先在 02 标签页还原最新独立快照。");
+                if (((!string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored) || (batch.VtsWindowChanged && !batch.VtsWindowRestored)) &&
+                    !string.IsNullOrEmpty(curVtsSa) &&
+                    BackupStore.HasNewerStandaloneSnapshotThanGlobal(VtsOptimizer.Scope, curVtsSa, batch.GlobalSeq))
+                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过 VTS 优化，请先在 03 标签页还原最新独立快照。");
+                if (batch.GameModeChanged && !batch.GameModeRestored &&
+                    SystemTuner.HasStandaloneGameModeBackupNewerThan(batch.GlobalSeq))
+                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独调整过游戏模式，请先还原独立游戏模式备份。");
 
                 bool needMate = !string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored;
                 bool needVts = !string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored;
-                bool needVtsWin = batch.VtsWindowChanged && !batch.VtsWindowRestored && batch.VtsWindowOriginal != null;
-                bool needGm = batch.GameModeChanged && !batch.GameModeRestored && batch.GameModeOriginal != null;
+                bool needVtsWin = (batch.VtsWindowChanged || batch.VtsWindowStage == "applied") && !batch.VtsWindowRestored;
+                bool needGm = (batch.GameModeChanged || batch.GameModeStage == "applied") && !batch.GameModeRestored;
+
+                // 高-05 & 高-06: Strictly validate nested GameModeOriginal & VtsWindowOriginal from raw JSON BEFORE touching anything!
+                GameModeBackup validatedGm = null;
+                if (needGm) {
+                    object rawGm;
+                    if (rawBatchDict == null || !rawBatchDict.TryGetValue("GameModeOriginal", out rawGm) || !(rawGm is Dictionary<string, object>))
+                        throw new InvalidDataException("统一批次 " + batch.BatchId + " 标记已修改游戏模式但缺少有效原始备份，已拒绝还原。");
+                    validatedGm = SystemTuner.ValidateGameModeBackupRaw((Dictionary<string, object>)rawGm);
+                }
+                VtsWindowBackup validatedVtsWin = null;
+                if (needVtsWin) {
+                    object rawWin;
+                    if (rawBatchDict == null || !rawBatchDict.TryGetValue("VtsWindowOriginal", out rawWin) || !(rawWin is Dictionary<string, object>))
+                        throw new InvalidDataException("统一批次 " + batch.BatchId + " 标记已修改 VTS Unity 窗口但缺少有效原始备份，已拒绝还原。");
+                    validatedVtsWin = SystemTuner.ValidateVtsWindowBackupRaw((Dictionary<string, object>)rawWin);
+                }
 
                 if (needMate && MateOptimizer.IsMateRunning())
                     throw new Exception("请先完全退出「抖音直播伴侣」，再还原批次 " + batch.BatchId + "。");
                 if ((needVts || needVtsWin) && VtsOptimizer.IsVtsRunning())
                     throw new Exception("请先完全退出「VTube Studio」，再还原批次 " + batch.BatchId + "。");
 
+                // 高-01: Preserve previous batch state BEFORE transitioning to "restoring"!
+                string prevBatchState = batch.State;
                 batch.State = "restoring";
                 BackupStore.UpdateUnifiedBatch(batchFile, batch);
 
@@ -426,37 +482,49 @@ namespace MateLite.Core {
                 var errors = new List<string>();
 
                 if (needMate) {
-                    try {
-                        int n = BackupStore.RestoreByTxId(MateOptimizer.Scope, curMateRoot, batch.MateTxId);
+                    var res = BackupStore.RestoreByTxIdDetailed(MateOptimizer.Scope, curMateRoot, batch.MateTxId, batch.BatchId);
+                    bool unstartedAllowed = res.Status == TxRestoreStatus.NeverStarted &&
+                        (batch.MateStage == "planned" || (string.IsNullOrEmpty(batch.MateStage) && prevBatchState == "preparing"));
+                    if (res.Status == TxRestoreStatus.Restored || res.Status == TxRestoreStatus.AlreadyRestored || unstartedAllowed) {
                         batch.MateRestored = true;
+                        batch.MateStage = "restored";
                         BackupStore.UpdateUnifiedBatch(batchFile, batch);
-                        if (n > 0) done.Add("伴侣 " + n + " 个文件");
-                    } catch (FileNotFoundException) {
-                        if (batch.State == "preparing") { batch.MateRestored = true; BackupStore.UpdateUnifiedBatch(batchFile, batch); }
-                        else errors.Add("伴侣：未找到事务 " + batch.MateTxId);
-                    } catch (Exception ex) { errors.Add("伴侣：" + ex.Message); }
+                        if (res.FilesRestored > 0) done.Add("伴侣 " + res.FilesRestored + " 个文件");
+                    } else {
+                        errors.Add("伴侣：" + res.Message);
+                    }
                 }
                 if (needVts) {
-                    try {
-                        if (string.IsNullOrEmpty(curVtsSa)) throw new Exception("未检测到当前 VTS 安装目录");
-                        int n = BackupStore.RestoreByTxId(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId);
-                        batch.VtsRestored = true;
-                        BackupStore.UpdateUnifiedBatch(batchFile, batch);
-                        if (n > 0) done.Add("VTS " + n + " 个文件");
-                    } catch (Exception ex) { errors.Add("VTS：" + ex.Message); }
+                    if (string.IsNullOrEmpty(curVtsSa)) {
+                        errors.Add("VTS：未检测到当前 VTS 安装目录");
+                    } else {
+                        var res = BackupStore.RestoreByTxIdDetailed(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId, batch.BatchId);
+                        bool unstartedAllowed = res.Status == TxRestoreStatus.NeverStarted &&
+                            (batch.VtsStage == "planned" || (string.IsNullOrEmpty(batch.VtsStage) && prevBatchState == "preparing"));
+                        if (res.Status == TxRestoreStatus.Restored || res.Status == TxRestoreStatus.AlreadyRestored || unstartedAllowed) {
+                            batch.VtsRestored = true;
+                            batch.VtsStage = "restored";
+                            BackupStore.UpdateUnifiedBatch(batchFile, batch);
+                            if (res.FilesRestored > 0) done.Add("VTS " + res.FilesRestored + " 个文件");
+                        } else {
+                            errors.Add("VTS：" + res.Message);
+                        }
+                    }
                 }
                 if (needVtsWin) {
                     try {
-                        SystemTuner.RestoreVtsUnityWindowState(batch.VtsWindowOriginal);
+                        SystemTuner.RestoreVtsUnityWindowState(validatedVtsWin);
                         batch.VtsWindowRestored = true;
+                        batch.VtsWindowStage = "restored";
                         BackupStore.UpdateUnifiedBatch(batchFile, batch);
                         done.Add("VTS Unity 窗口注册表");
                     } catch (Exception ex) { errors.Add("VTS 窗口注册表：" + ex.Message); }
                 }
                 if (needGm) {
                     try {
-                        SystemTuner.ApplyGameModeStateVerified(batch.GameModeOriginal);
+                        SystemTuner.ApplyGameModeStateVerified(validatedGm);
                         batch.GameModeRestored = true;
+                        batch.GameModeStage = "restored";
                         BackupStore.UpdateUnifiedBatch(batchFile, batch);
                         done.Add("Windows 游戏模式");
                     } catch (Exception ex) { errors.Add("游戏模式：" + ex.Message); }
@@ -468,7 +536,7 @@ namespace MateLite.Core {
                 }
                 batch.State = "restored";
                 BackupStore.UpdateUnifiedBatch(batchFile, batch);
-                return "已按批次 " + batch.BatchId + " 完整还原：" + (done.Count == 0 ? "全部子项此前均已完成" : string.Join(" · ", done));
+                return "已按批次 " + batch.BatchId + " 完整还原：" + (done.Count == 0 ? "全部子项此前均已完成或未实际修改" : string.Join(" · ", done));
             }
 
             bool hasMate = BackupStore.HasCommittedSnapshot(MateOptimizer.Scope, curMateRoot);
@@ -477,9 +545,15 @@ namespace MateLite.Core {
             if (hasVts && VtsOptimizer.IsVtsRunning()) throw new Exception("请先完全退出「VTube Studio」，再执行还原。");
 
             var parts = new List<string>();
-            if (hasMate) { int m = BackupStore.RestoreLatestSnapshot(MateOptimizer.Scope, curMateRoot); if (m > 0) parts.Add("伴侣 " + m + " 个文件"); }
-            if (hasVts) { int v = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa); if (v > 0) parts.Add("VTS " + v + " 个文件"); }
-            if (SystemTuner.RestoreVtsUnityWindowBackup()) parts.Add("VTS Unity 窗口注册表");
+            if (hasMate) {
+                var m = BackupStore.RestoreLatestSnapshot(MateOptimizer.Scope, curMateRoot);
+                if (m.FilesRestored > 0) parts.Add("伴侣 " + m.FilesRestored + " 个文件");
+            }
+            if (hasVts) {
+                var v = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa);
+                if (v.FilesRestored > 0) parts.Add("VTS " + v.FilesRestored + " 个文件");
+                if (v.VtsWindowRestored) parts.Add("VTS Unity 窗口注册表");
+            }
             if (SystemTuner.RestoreGameModeBackup()) parts.Add("Windows 游戏模式");
             return parts.Count == 0 ? "没有可还原的操作快照或系统变更。" : "已还原：" + string.Join(" · ", parts);
         }

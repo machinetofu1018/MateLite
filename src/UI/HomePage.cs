@@ -14,15 +14,25 @@ namespace MateLite.UI {
         ComboBox gamePicker;
         CheckBox live2dToggle;
         Button isolateBtn;
+        TextBlock heroTitle, heroSubtitle;
         TextBlock isoStatusTitle, isoStatusDetail;
         Border isoBadge;
         ContentControl coreMapHost;
+
+        // Clean Mode overview card (visible when DebugMode == false; zero polling!)
+        Border cleanOverviewCard;
+        TextBlock cleanMateVal, cleanVtsVal, cleanSysVal;
+
+        // Debug Mode telemetry UI (visible ONLY when DebugMode == true!)
+        UniformGrid kpiGrid;
+        Border chartCard, breakdownCard;
         Charts.LiveAreaChart areaChart;
         TextBlock[] kpiValues = new TextBlock[4];
         TextBlock[] kpiSub = new TextBlock[4];
         Charts.Sparkline[] sparks = new Charts.Sparkline[4];
         StackPanel breakdownRows;
         TextBlock bottleneckHint;
+
         List<Tuple<string, string>> discoveredGames = new List<Tuple<string, string>>();
         bool bindingGames;
 
@@ -57,13 +67,15 @@ namespace MateLite.UI {
             header.Children.Add(rightTools);
 
             var tBox = new StackPanel();
-            tBox.Children.Add(Theme.Text("实时监控与核心隔离", 22, Theme.Ink, true));
-            tBox.Children.Add(Theme.Text("直观透视直播链路开销 · 隔离干扰核心 · 守护游戏帧时间", 12, Theme.Muted));
+            heroTitle = Theme.Text("轻跑控制台", 22, Theme.Ink, true);
+            heroSubtitle = Theme.Text("极致低占用开播模式 · 已停用实时监控与图表轮询，零后台采样开销", 12, Theme.Muted);
+            tBox.Children.Add(heroTitle);
+            tBox.Children.Add(heroSubtitle);
             header.Children.Add(tBox);
             page.Children.Add(header);
 
-            // 4 KPI Cards with mini vector sparklines
-            var kpiGrid = new UniformGrid { Columns = 4, Margin = new Thickness(0, 0, 0, 14) };
+            // 4 KPI Cards with mini vector sparklines (Debug Mode ONLY)
+            kpiGrid = new UniformGrid { Columns = 4, Margin = new Thickness(0, 0, 0, 14) };
             string[] titles = { "直播链路 CPU", "直播链路 GPU 3D", "NVENC 编码器", "系统 CPU / GPU 活跃率" };
             string[] colors = { Theme.Cyan, Theme.Amber, Theme.Emerald, Theme.Indigo };
             for (int i = 0; i < 4; i++) {
@@ -92,13 +104,42 @@ namespace MateLite.UI {
             }
             page.Children.Add(kpiGrid);
 
-            // Middle 2-Column Split: Left = Real-Time Dual Area Chart | Right = CPU Core Topology & Isolation Control
+            // Middle 2-Column Split: Left = Clean Overview (Clean Mode) OR Live Area Chart (Debug Mode) | Right = CPU Core Topology & Isolation Control
             var split = new Grid { Margin = new Thickness(0, 0, 0, 14) };
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
-            // Left: Live Dual Area Chart Card
+            var leftSlot = new Grid();
+
+            // Clean Mode Left Card: Zero-Overhead Streaming Status Summary
+            var cleanBody = new StackPanel();
+            var cleanHead = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            var zeroPill = Theme.Pill("零采样开销 · 遥测已休眠", Theme.EmeraldSoft, Theme.Emerald, 10.5);
+            DockPanel.SetDock(zeroPill, Dock.Right);
+            cleanHead.Children.Add(zeroPill);
+            cleanHead.Children.Add(Theme.Text("直播环境快速总览", 15, Theme.Ink, true));
+            cleanBody.Children.Add(cleanHead);
+
+            cleanBody.Children.Add(BuildCleanTile("02  抖音直播伴侣", out cleanMateVal, "调整配置 →", () => host.NavigateToTuneTab(1)));
+            cleanBody.Children.Add(BuildCleanTile("03  VTube Studio (Live2D)", out cleanVtsVal, "调整配置 →", () => host.NavigateToTuneTab(2)));
+            cleanBody.Children.Add(BuildCleanTile("04  Windows 系统环境", out cleanSysVal, "查看详情 →", () => host.NavigateToTuneTab(3)));
+
+            var cleanFoot = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var openDbgBtn = Theme.ActionButton("开启调试与评测", Theme.WellBg, Theme.Cyan, () => host.SetDebugMode(true, true), 12, 6);
+            DockPanel.SetDock(openDbgBtn, Dock.Right);
+            cleanFoot.Children.Add(openDbgBtn);
+            var dbgHint = Theme.Text("日常开播保持极简零轮询；需要曲线对比或 60 秒验证时再开启调试模式。", 11.5, Theme.Subtle);
+            dbgHint.VerticalAlignment = VerticalAlignment.Center;
+            dbgHint.Margin = new Thickness(0, 0, 10, 0);
+            cleanFoot.Children.Add(dbgHint);
+            cleanBody.Children.Add(cleanFoot);
+
+            cleanOverviewCard = Theme.Card(cleanBody, 18, 16);
+            cleanOverviewCard.Margin = new Thickness(0);
+            leftSlot.Children.Add(cleanOverviewCard);
+
+            // Debug Mode Left Card: Live Dual Area Chart
             var chartCardBody = new StackPanel();
             var chHead = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var chLeg = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -113,12 +154,14 @@ namespace MateLite.UI {
 
             areaChart = new Charts.LiveAreaChart(Theme.Cyan, Theme.Amber, 152);
             chartCardBody.Children.Add(areaChart);
-            var chartCard = Theme.Card(chartCardBody, 18, 14);
+            chartCard = Theme.Card(chartCardBody, 18, 14);
             chartCard.Margin = new Thickness(0);
-            Grid.SetColumn(chartCard, 0);
-            split.Children.Add(chartCard);
+            leftSlot.Children.Add(chartCard);
 
-            // Right: CPU Topology Visual Grid + Primary Isolation Control
+            Grid.SetColumn(leftSlot, 0);
+            split.Children.Add(leftSlot);
+
+            // Right: CPU Topology Visual Grid + Primary Isolation Control (Always visible)
             var isoBody = new StackPanel();
             var isoHead = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             isoBadge = Theme.Pill("待机中", Theme.WellBg, Theme.Muted, 11);
@@ -138,7 +181,7 @@ namespace MateLite.UI {
             isoBody.Children.Add(coreMapHost);
 
             var isoActions = new DockPanel();
-            var tuneLink = Theme.ActionButton("调整隔离策略", Theme.WellBg, Theme.InkSoft, () => host.Navigate(1), 12, 8);
+            var tuneLink = Theme.ActionButton("调整隔离策略", Theme.WellBg, Theme.InkSoft, () => host.NavigateToTuneTab(0), 12, 8);
             DockPanel.SetDock(tuneLink, Dock.Left);
             isoActions.Children.Add(tuneLink);
             isolateBtn = Theme.PrimaryButton("开启实时核心隔离", () => host.ToggleIsolation(), 18, 8);
@@ -153,26 +196,101 @@ namespace MateLite.UI {
 
             page.Children.Add(split);
 
-            // Bottom Card: Visual Bottleneck Breakdown with Inline Progress Meters
-            var breakCard = new StackPanel();
+            // Bottom Card: Visual Bottleneck Breakdown (Debug Mode ONLY)
+            var breakCardBody = new StackPanel();
             var bHead = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            var goTune = Theme.ActionButton("前往优化瓶颈 →", Theme.CyanSoft, Theme.Cyan, () => host.Navigate(1), 12, 5);
+            var goTune = Theme.ActionButton("前往优化瓶颈 →", Theme.CyanSoft, Theme.Cyan, () => host.NavigateToTuneTab(1), 12, 5);
             DockPanel.SetDock(goTune, Dock.Right);
             bHead.Children.Add(goTune);
             bHead.Children.Add(Theme.Text("组件实时耗时拆解（含比例进度条）", 15, Theme.Ink, true));
-            breakCard.Children.Add(bHead);
+            breakCardBody.Children.Add(bHead);
 
             bottleneckHint = Theme.Text("等待首次采样…", 12, Theme.Cyan);
             bottleneckHint.Margin = new Thickness(0, 0, 0, 10);
-            breakCard.Children.Add(bottleneckHint);
+            breakCardBody.Children.Add(bottleneckHint);
 
-            breakCard.Children.Add(BuildTableHeader());
+            breakCardBody.Children.Add(BuildTableHeader());
             breakdownRows = new StackPanel();
-            breakCard.Children.Add(breakdownRows);
-            page.Children.Add(Theme.Card(breakCard, 20, 16));
+            breakCardBody.Children.Add(breakdownRows);
+            breakdownCard = Theme.Card(breakCardBody, 20, 16);
+            page.Children.Add(breakdownCard);
 
             Root = Theme.DarkScroll(page);
             ReloadGames();
+        }
+
+        static Border BuildCleanTile(string label, out TextBlock valueBlock, string actionLabel, Action onClick) {
+            var d = new DockPanel();
+            var btn = Theme.ActionButton(actionLabel, Theme.CardAltBg, Theme.Cyan, onClick, 10, 5);
+            btn.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(btn, Dock.Right);
+            d.Children.Add(btn);
+
+            var left = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            left.Children.Add(Theme.Text(label, 12, Theme.Muted, true));
+            valueBlock = Theme.Mono("正在读取配置…", 11.5, Theme.InkSoft);
+            valueBlock.Margin = new Thickness(0, 3, 0, 0);
+            left.Children.Add(valueBlock);
+            d.Children.Add(left);
+
+            return new Border {
+                Child = d,
+                Background = Theme.Brush(Theme.WellBg),
+                BorderBrush = Theme.Brush(Theme.BorderSoft),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(13, 10, 13, 10),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+        }
+
+        public void SetDebugMode(bool enabled) {
+            if (enabled) {
+                heroTitle.Text = "实时监控与核心隔离";
+                heroSubtitle.Text = "调试与评测模式已开启 · 实时透视直播链路开销 · 隔离干扰核心";
+                kpiGrid.Visibility = Visibility.Visible;
+                chartCard.Visibility = Visibility.Visible;
+                breakdownCard.Visibility = Visibility.Visible;
+                cleanOverviewCard.Visibility = Visibility.Collapsed;
+            } else {
+                heroTitle.Text = "轻跑控制台";
+                heroSubtitle.Text = "极致低占用开播模式 · 已停用实时监控与图表轮询，零后台采样开销";
+                kpiGrid.Visibility = Visibility.Collapsed;
+                chartCard.Visibility = Visibility.Collapsed;
+                breakdownCard.Visibility = Visibility.Collapsed;
+                cleanOverviewCard.Visibility = Visibility.Visible;
+                RefreshCleanOverview();
+            }
+        }
+
+        /// <summary>
+        /// Passive, one-shot config read for Clean Mode overview (ZERO background timers, ZERO PDH/NVML!).
+        /// </summary>
+        public void RefreshCleanOverview() {
+            try {
+                var m = MateOptimizer.Inspect();
+                cleanMateVal.Text = m.Installed
+                    ? string.Format("{0} · 预设 {1} · {2} @ {3} FPS",
+                        m.Encoder, m.Preset, m.Resolution, m.Fps >= 0 ? m.Fps.ToString() : "?")
+                    : "未检测到抖音直播伴侣配置";
+
+                if (!host.Config.UseLive2D) {
+                    cleanVtsVal.Text = "Live2D 开关已关闭（纯游戏直播模式）";
+                } else {
+                    var v = VtsOptimizer.Inspect();
+                    var uw = SystemTuner.InspectVtsUnityWindow();
+                    cleanVtsVal.Text = v.Installed
+                        ? string.Format("Unity 窗口：{0} · GPU 优先：{1} · 面捕 {2}",
+                            uw.Summary, !v.SetGpuPriority.HasValue ? "未知" : (v.SetGpuPriority.Value ? "开" : "关"), v.WebcamRes)
+                        : "未检测到 VTube Studio";
+                }
+
+                bool gmKnown;
+                bool gmOn = SystemTuner.ReadGameMode(out gmKnown);
+                cleanSysVal.Text = string.Format("Windows 游戏模式：{0} · 隔离目标：{1}",
+                    !gmKnown ? "未知" : (gmOn ? "已开启" : "未开启"),
+                    host.Topology.IsolatedRangeLabel);
+            } catch { }
         }
 
         static StackPanel LegendChip(string hex, string text) {
@@ -200,7 +318,6 @@ namespace MateLite.UI {
             bindingGames = true;
             try {
                 discoveredGames = MateOptimizer.DiscoverGames();
-                // L-R06: Always include currently configured game if not auto-discovered so UI & config never diverge!
                 if (!string.IsNullOrWhiteSpace(host.Config.GameProcess) &&
                     !discoveredGames.Any(x => string.Equals(x.Item1, host.Config.GameProcess, StringComparison.OrdinalIgnoreCase))) {
                     discoveredGames.Insert(0, Tuple.Create(host.Config.GameProcess, host.Config.GameProcess + "（当前配置）"));
@@ -243,7 +360,7 @@ namespace MateLite.UI {
                 ((TextBlock)isoBadge.Child).Foreground = Theme.Brush(Theme.Muted);
                 isoStatusDetail.Text = host.Topology.StrategySummary;
             } else {
-                bool warn = st != null && st.Errors > 0 && st.IsolatedProcesses == 0;
+                bool warn = st != null && ((st.Errors > 0 && st.IsolatedProcesses == 0) || !st.FullyRestored || st.ExternalConflicts > 0);
                 isolateBtn.Content = "停止并还原";
                 isolateBtn.Background = Theme.Brush(Theme.EmeraldSoft);
                 isolateBtn.Foreground = Theme.Brush(Theme.Emerald);
@@ -259,7 +376,7 @@ namespace MateLite.UI {
 
             kpiValues[0].Text = BenchStorage.Fmt(snap.StreamPipelineCpu, "%");
             kpiSub[0].Text = snap.StreamApp + (host.Config.UseLive2D ? " + Live2D" : "");
-            sparks[0].Push(snap.StreamPipelineCpu); // L-R03: Push <0 as explicit gap break
+            sparks[0].Push(snap.StreamPipelineCpu);
 
             kpiValues[1].Text = BenchStorage.Fmt(snap.StreamPipelineGpu3D, "%");
             kpiSub[1].Text = snap.UsedVramMB >= 0 ? "已用显存 " + snap.UsedVramMB.ToString("F0") + " MB（主适配器 3D）" : "主适配器 3D 引擎占比";
@@ -282,9 +399,10 @@ namespace MateLite.UI {
             breakdownRows.Children.Clear();
             ComponentMetrics topCpu = null, top3D = null;
             double maxCpu = 0, max3D = 0;
+            bool anySampleFail = false;
 
             foreach (var c in snap.Components) {
-                // 低-03: Include OBS in streaming component ranking; separate CPU vs 3D leaders (no "耗电" claim)
+                if (c.Running && (c.CpuSampleFailed || c.GpuSampleFailed)) anySampleFail = true;
                 if (c.Key != "game") {
                     if (!c.CpuSampleFailed && c.CpuPercent > maxCpu) { maxCpu = c.CpuPercent; topCpu = c; }
                     if (!c.GpuSampleFailed && c.Gpu3DPercent > max3D) { max3D = c.Gpu3DPercent; top3D = c; }
@@ -338,6 +456,9 @@ namespace MateLite.UI {
                 if (top3D != null && max3D >= 0.5) hints.Add(string.Format("GPU 3D 最高：{0} ({1})", top3D.Name, BenchStorage.Fmt(top3D.Gpu3DPercent, "%")));
                 bottleneckHint.Text = "当前直播组件主要负载来源 — " + string.Join("  ·  ", hints);
                 bottleneckHint.Foreground = Theme.Brush(Theme.Amber);
+            } else if (anySampleFail) {
+                bottleneckHint.Text = "部分运行中组件计数器暂缺或正在建立基线，等待下一次完整采样…";
+                bottleneckHint.Foreground = Theme.Brush(Theme.Muted);
             } else {
                 bottleneckHint.Text = "当前未检测到高负载直播组件；开启抖音直播伴侣、OBS 或 VTube Studio 后将自动绘制曲线。";
                 bottleneckHint.Foreground = Theme.Brush(Theme.Muted);

@@ -37,6 +37,7 @@ namespace MateLite.Core {
         public bool JobRateCapActive;
         public int Errors;
         public int LastErrorCode;
+        public int ExternalConflicts;
         public bool FullyRestored = true;
         public int UnrestoredProcesses;
         public string IsolatedCoresLabel = "";
@@ -52,7 +53,9 @@ namespace MateLite.Core {
         public bool CpuSetDirty;
         public bool OriginalCpuSetsKnown;
         public uint[] OriginalCpuSetIds = new uint[0];
-        public uint[] AppliedCpuSetIds = new uint[0]; // M-R01: detect external modification before restoring
+        public uint[] AppliedCpuSetIds = new uint[0]; // Confirmed last applied CPU Sets
+        public uint[] PendingAppliedCpuSetIds = new uint[0]; // 高-08: Target set being written during applying phase
+        public string CpuSetApplyPhase = "idle"; // idle | applying | applied
         public bool PriorityDirty;
         public uint OriginalPriorityClass = 0x20;
         public bool EcoDirty;
@@ -140,6 +143,9 @@ namespace MateLite.Core {
             public bool OriginalCpuSetsKnown;
             public uint[] OriginalCpuSetIds = new uint[0];
             public uint[] AppliedCpuSetIds = new uint[0];
+            public uint[] PendingAppliedCpuSetIds = new uint[0];
+            public string CpuSetApplyPhase = "idle";
+            public bool ExternalCpuSetConflict;
             public bool CpuSetDirty;
             public bool CpuSetVerified;
             public bool PriorityDirty;
@@ -163,6 +169,8 @@ namespace MateLite.Core {
                     OriginalCpuSetsKnown = OriginalCpuSetsKnown,
                     OriginalCpuSetIds = OriginalCpuSetIds ?? new uint[0],
                     AppliedCpuSetIds = AppliedCpuSetIds ?? new uint[0],
+                    PendingAppliedCpuSetIds = PendingAppliedCpuSetIds ?? new uint[0],
+                    CpuSetApplyPhase = CpuSetApplyPhase ?? "idle",
                     PriorityDirty = PriorityDirty,
                     OriginalPriorityClass = OriginalPriorityClass,
                     EcoDirty = EcoDirty,
@@ -416,7 +424,20 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Mutex-protected orphan recovery + Win32 error-discriminated named Job recovery (fixes H-R03, H-R04, M-R01, M-R02).
+        /// 高-08: Checks whether current CPU Sets match MateLite's confirmed applied set OR in-flight pending set
+        /// (so a crash between WAL write and Win32 syscall never mistakenly discards restore responsibility!).
+        /// </summary>
+        static bool MatchesManagedCpuSet(uint[] curSets, uint[] confirmedApplied, uint[] pendingApplied, string applyPhase) {
+            bool hasConfirmed = confirmedApplied != null && confirmedApplied.Length > 0;
+            bool hasPending = string.Equals(applyPhase, "applying", StringComparison.OrdinalIgnoreCase) && pendingApplied != null && pendingApplied.Length > 0;
+            if (!hasConfirmed && !hasPending) return true;
+            if (hasConfirmed && CpuSetsEqual(curSets, confirmedApplied)) return true;
+            if (hasPending && CpuSetsEqual(curSets, pendingApplied)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Mutex-protected orphan recovery + Win32 error-discriminated named Job recovery (fixes H-R03, H-R04, M-R01, M-R02, 高-08).
         /// </summary>
         public static RecoveryReport RecoverOrphanedEntries() {
             var report = new RecoveryReport();
@@ -478,13 +499,15 @@ namespace MateLite.Core {
                                     ok = false;
                                 } else {
                                     uint[] curSets;
+                                    uint[] orig = rec.OriginalCpuSetIds ?? new uint[0];
                                     if (!TryGetProcessCpuSets(h, out curSets)) {
                                         ok = false;
-                                    } else if (rec.AppliedCpuSetIds != null && rec.AppliedCpuSetIds.Length > 0 && !CpuSetsEqual(curSets, rec.AppliedCpuSetIds)) {
-                                        // M-R01: Externally modified away from our applied sets -> preserve external user choice
+                                    } else if (CpuSetsEqual(curSets, orig)) {
+                                        rec.CpuSetDirty = false;
+                                    } else if (!MatchesManagedCpuSet(curSets, rec.AppliedCpuSetIds, rec.PendingAppliedCpuSetIds, rec.CpuSetApplyPhase)) {
+                                        // M-R01 & 高-08: Matches NEITHER confirmed nor in-flight pending set -> genuine external modification
                                         rec.CpuSetDirty = false;
                                     } else {
-                                        uint[] orig = rec.OriginalCpuSetIds ?? new uint[0];
                                         bool setOk = orig.Length == 0
                                             ? SetProcessDefaultCpuSets(h, null, 0)
                                             : SetProcessDefaultCpuSets(h, orig, (uint)orig.Length);
@@ -545,13 +568,16 @@ namespace MateLite.Core {
                     allOk = false;
                 } else {
                     uint[] curSets;
+                    uint[] orig = tp.OriginalCpuSetIds ?? new uint[0];
                     if (!TryGetProcessCpuSets(tp.Handle, out curSets)) {
                         allOk = false;
-                    } else if (tp.AppliedCpuSetIds != null && tp.AppliedCpuSetIds.Length > 0 && !CpuSetsEqual(curSets, tp.AppliedCpuSetIds)) {
-                        // M-R01: External tool changed CPU Sets -> preserve external setting
+                    } else if (CpuSetsEqual(curSets, orig)) {
                         tp.CpuSetDirty = tp.CpuSetVerified = false;
+                    } else if (!MatchesManagedCpuSet(curSets, tp.AppliedCpuSetIds, tp.PendingAppliedCpuSetIds, tp.CpuSetApplyPhase)) {
+                        // M-R01 & 高-08: Genuine external modification -> preserve external setting
+                        tp.CpuSetDirty = tp.CpuSetVerified = false;
+                        tp.ExternalCpuSetConflict = true;
                     } else {
-                        uint[] orig = tp.OriginalCpuSetIds ?? new uint[0];
                         bool setOk = orig.Length == 0
                             ? SetProcessDefaultCpuSets(tp.Handle, null, 0)
                             : SetProcessDefaultCpuSets(tp.Handle, orig, (uint)orig.Length);
@@ -760,10 +786,19 @@ namespace MateLite.Core {
                             tracked.Remove(kv.Key);
                             continue;
                         }
-                        if (doReverify && tp.CpuSetVerified) {
+                        if (doReverify && tp.CpuSetVerified && !tp.ExternalCpuSetConflict) {
                             uint[] liveSets;
-                            if (!TryGetProcessCpuSets(tp.Handle, out liveSets) || !CpuSetsEqual(liveSets, tp.AppliedCpuSetIds)) {
+                            if (TryGetProcessCpuSets(tp.Handle, out liveSets) && !CpuSetsEqual(liveSets, tp.AppliedCpuSetIds)) {
+                                // 高-07: External tool modified CPU Sets -> enter conflict state, NEVER overwrite user's external change!
+                                tp.ExternalCpuSetConflict = true;
                                 tp.CpuSetVerified = false;
+                                tp.CpuSetDirty = false;
+                                tp.CpuSetApplyPhase = "idle";
+                                tp.PendingAppliedCpuSetIds = new uint[0];
+                                try {
+                                    if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger());
+                                    else TryRemoveFromLedger(tp.Pid, tp.CreationTicks);
+                                } catch { }
                             }
                         }
                         bool roleWanted = tp.Role == "live2d" ? pol.IsolateLive2D : pol.IsolateMateUi;
@@ -775,7 +810,7 @@ namespace MateLite.Core {
                             } else { errors++; }
                             continue;
                         }
-                        if (!tp.CpuSetVerified && tp.OriginalCpuSetsKnown && topo.IsolatedCpuSetIds.Length > 0) {
+                        if (!tp.CpuSetVerified && !tp.ExternalCpuSetConflict && tp.OriginalCpuSetsKnown && topo.IsolatedCpuSetIds.Length > 0) {
                             ApplyCpuSetsVerified(tp, topo.IsolatedCpuSetIds, ref errors, ref lastErr);
                         }
                         if (tp.Role != "live2d") {
@@ -877,6 +912,8 @@ namespace MateLite.Core {
                                             tp.OriginalCpuSetsKnown = existingRec.OriginalCpuSetsKnown;
                                             tp.OriginalCpuSetIds = existingRec.OriginalCpuSetIds ?? new uint[0];
                                             tp.AppliedCpuSetIds = existingRec.AppliedCpuSetIds ?? new uint[0];
+                                            tp.PendingAppliedCpuSetIds = existingRec.PendingAppliedCpuSetIds ?? new uint[0];
+                                            tp.CpuSetApplyPhase = existingRec.CpuSetApplyPhase ?? "idle";
                                             tp.CpuSetDirty = existingRec.CpuSetDirty;
                                             tp.PriorityDirty = existingRec.PriorityDirty;
                                             tp.OriginalPriorityClass = existingRec.OriginalPriorityClass;
@@ -931,6 +968,7 @@ namespace MateLite.Core {
 
                     bool curCorrupt;
                     int curUnresolved = CountUnresolvedInLedger(mySession, out curCorrupt);
+                    int extConflicts = tracked.Values.Count(x => x.ExternalCpuSetConflict);
                     lock (sync) {
                         status.Active = true;
                         status.WaitingGame = false;
@@ -940,53 +978,82 @@ namespace MateLite.Core {
                         status.JobRateCapActive = jobState == JobRateState.Enabled;
                         status.Errors = errors;
                         status.LastErrorCode = lastErr;
+                        status.ExternalConflicts = extConflicts;
                         status.UnrestoredProcesses = curUnresolved;
                         status.FullyRestored = curUnresolved == 0 && !curCorrupt;
-                        status.State = errors > 0 && status.IsolatedProcesses == 0 ? "权限不足或应用失败" : "核心隔离生效中";
-                        status.Detail = string.Format("已隔离 {0} 个进程至 {1} · 网页限速 {2} 个（{3}）· 保护 MediaSDK 推流",
+                        status.State = errors > 0 && status.IsolatedProcesses == 0 ? "权限不足或应用失败"
+                            : (status.IsolatedProcesses == 0 ? "等待目标进程" : "核心隔离生效中");
+                        status.Detail = string.Format("已隔离 {0} 个进程至 {1} · 网页限速 {2} 个（{3}）{4}",
                             status.IsolatedProcesses, topo.IsolatedRangeLabel, status.CappedRenderers,
-                            jobState == JobRateState.Enabled ? activeJobCap + "%" : "未限速");
+                            jobState == JobRateState.Enabled ? activeJobCap + "%" : "未限速",
+                            extConflicts > 0 ? " · 保留外部修改 " + extConflicts + " 项" : " · 保护 MediaSDK 推流");
                     }
                     Thread.Sleep(550);
                 }
             } finally {
-                running = false;
-                for (int attempt = 0; attempt < 4; attempt++) {
-                    try { deactivateAll(); } catch { }
-                    bool c;
-                    if (CountUnresolvedInLedger(mySession, out c) == 0 && !c && jobState == JobRateState.Disabled) break;
-                    Thread.Sleep(200);
+                // 中-08: Outer finally guarantees native handle & Job disposal even if ledger mutex times out!
+                try {
+                    running = false;
+                    for (int attempt = 0; attempt < 4; attempt++) {
+                        try { deactivateAll(); } catch { }
+                        try {
+                            bool c;
+                            if (CountUnresolvedInLedger(mySession, out c) == 0 && !c && jobState == JobRateState.Disabled) break;
+                        } catch { }
+                        Thread.Sleep(200);
+                    }
+                } finally {
+                    foreach (var tp in tracked.Values) { try { tp.Dispose(); } catch { } }
+                    tracked.Clear();
+                    if (!rendererJob.IsInvalid) { try { rendererJob.Dispose(); } catch { } }
                 }
-                foreach (var tp in tracked.Values) { try { tp.Dispose(); } catch { } }
-                tracked.Clear();
-                if (!rendererJob.IsInvalid) { try { rendererJob.Dispose(); } catch { } }
             }
 
             // H-R05: Final exit code MUST consult actual unresolved WAL ledger count + Job state!
-            bool finalCorrupt;
-            int finalLedgerLeft = CountUnresolvedInLedger(mySession, out finalCorrupt);
+            bool finalCorrupt = false;
+            int finalLedgerLeft = 1;
+            try { finalLedgerLeft = CountUnresolvedInLedger(mySession, out finalCorrupt); }
+            catch { finalCorrupt = true; }
             return (finalLedgerLeft == 0 && !finalCorrupt && jobState == JobRateState.Disabled) ? 0 : 2;
         }
 
         static void ApplyCpuSetsVerified(TrackedProcess tp, uint[] targetSets, ref int errors, ref int lastErr) {
-            // 高-05: Preserve prior unresolved dirty flag & applied sets so a failed re-apply NEVER erases prior recovery responsibility!
+            // 高-08: Persist PendingAppliedCpuSetIds + "applying" phase WITHOUT overwriting Confirmed AppliedCpuSetIds!
             bool hadPriorDirty = tp.CpuSetDirty;
-            uint[] priorApplied = tp.AppliedCpuSetIds;
+            uint[] priorConfirmed = tp.AppliedCpuSetIds ?? new uint[0];
+            string priorPhase = tp.CpuSetApplyPhase ?? "idle";
+
             tp.CpuSetDirty = true;
-            tp.AppliedCpuSetIds = targetSets;
-            try { UpsertLedgerStrict(tp.ToLedger()); } catch { tp.CpuSetDirty = hadPriorDirty; tp.AppliedCpuSetIds = priorApplied; errors++; return; }
+            tp.PendingAppliedCpuSetIds = targetSets;
+            tp.CpuSetApplyPhase = "applying";
+            try { UpsertLedgerStrict(tp.ToLedger()); }
+            catch {
+                tp.CpuSetDirty = hadPriorDirty;
+                tp.PendingAppliedCpuSetIds = new uint[0];
+                tp.CpuSetApplyPhase = priorPhase;
+                errors++; return;
+            }
 
             if (SetProcessDefaultCpuSets(tp.Handle, targetSets, (uint)targetSets.Length)) {
                 uint[] verify;
                 if (TryGetProcessCpuSets(tp.Handle, out verify) && CpuSetsEqual(targetSets, verify)) {
+                    tp.AppliedCpuSetIds = targetSets;
+                    tp.PendingAppliedCpuSetIds = new uint[0];
+                    tp.CpuSetApplyPhase = "applied";
                     tp.CpuSetVerified = true;
+                    try { UpsertLedgerStrict(tp.ToLedger()); } catch { }
                 } else {
                     errors++;
+                    tp.PendingAppliedCpuSetIds = new uint[0];
+                    tp.CpuSetApplyPhase = hadPriorDirty ? "applied" : "idle";
                     if (!hadPriorDirty) RestoreTrackedVerified(tp, true, false, false);
+                    else { try { UpsertLedgerStrict(tp.ToLedger()); } catch { } }
                 }
             } else {
                 tp.CpuSetDirty = hadPriorDirty;
-                tp.AppliedCpuSetIds = hadPriorDirty ? priorApplied : new uint[0];
+                tp.AppliedCpuSetIds = hadPriorDirty ? priorConfirmed : new uint[0];
+                tp.PendingAppliedCpuSetIds = new uint[0];
+                tp.CpuSetApplyPhase = hadPriorDirty ? "applied" : "idle";
                 try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
                 errors++;
                 lastErr = Marshal.GetLastWin32Error();
@@ -1064,13 +1131,22 @@ namespace MateLite.Core {
                         if (preserved == null || !CpuSetsEqual(preserved.OriginalCpuSetIds, customOrig))
                             throw new Exception("H-R02: WAL failed to preserve first-seen original CPU sets!");
 
-                        // Apply isolated sets & recover via WAL -> must restore back to customOrig!
+                        // 高-08 test: Crash window between WAL PendingAppliedCpuSetIds write and Win32 syscall MUST still restore customOrig!
                         if (!SetProcessDefaultCpuSets(h, topo.IsolatedCpuSetIds, (uint)topo.IsolatedCpuSetIds.Length)) throw new Exception("Apply isolated sets failed");
+                        UpsertLedgerStrict(new RecoveryRecord {
+                            Pid = proc.Id, SessionId = mySession, CreationTimeTicks = birth,
+                            ProcessName = proc.ProcessName, ImagePath = img,
+                            CpuSetDirty = true, OriginalCpuSetsKnown = true,
+                            OriginalCpuSetIds = customOrig,
+                            AppliedCpuSetIds = topo.IsolatedCpuSetIds,
+                            PendingAppliedCpuSetIds = new[] { topo.IsolatedCpuSetIds[topo.IsolatedCpuSetIds.Length - 1] },
+                            CpuSetApplyPhase = "applying"
+                        });
                         var rep = RecoverOrphanedEntries();
                         if (!rep.IsClean) throw new Exception("WAL recovery failed");
                         uint[] verifyCustom;
                         if (!TryGetProcessCpuSets(h, out verifyCustom) || !CpuSetsEqual(verifyCustom, customOrig))
-                            throw new Exception("WAL did not restore exact customOrig!");
+                            throw new Exception("高-08: WAL failed to restore exact customOrig during applying crash window!");
 
                         // Restore to empty cleanly
                         SetProcessDefaultCpuSets(h, null, 0);
@@ -1188,17 +1264,27 @@ namespace MateLite.Core {
         }
 
         async Task<IsolationStatus> ExchangeInternalAsync(IsolationPolicy policy, int timeoutMs) {
-            var writeTask = pipeWriter.WriteLineAsync(js.Serialize(policy));
-            if (await Task.WhenAny(writeTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != writeTask) throw new TimeoutException("IPC 写入超时");
-            await writeTask.ConfigureAwait(false);
-            await pipeWriter.FlushAsync().ConfigureAwait(false);
+            try {
+                var writeTask = pipeWriter.WriteLineAsync(js.Serialize(policy));
+                if (await Task.WhenAny(writeTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != writeTask) throw new TimeoutException("IPC 写入超时");
+                await writeTask.ConfigureAwait(false);
 
-            var readTask = pipeReader.ReadLineAsync();
-            if (await Task.WhenAny(readTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != readTask) throw new TimeoutException("IPC 读取超时");
-            string reply = await readTask.ConfigureAwait(false);
-            if (string.IsNullOrEmpty(reply)) throw new IOException("隔离后台断开连接");
-            var s = js.Deserialize<IsolationStatus>(reply);
-            return s ?? LastStatus;
+                // 中-08: Protect FlushAsync with timeout too
+                var flushTask = pipeWriter.FlushAsync();
+                if (await Task.WhenAny(flushTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != flushTask) throw new TimeoutException("IPC 刷新超时");
+                await flushTask.ConfigureAwait(false);
+
+                var readTask = pipeReader.ReadLineAsync();
+                if (await Task.WhenAny(readTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != readTask) throw new TimeoutException("IPC 读取超时");
+                string reply = await readTask.ConfigureAwait(false);
+                if (string.IsNullOrEmpty(reply)) throw new IOException("隔离后台断开连接");
+                var s = js.Deserialize<IsolationStatus>(reply);
+                return s ?? LastStatus;
+            } catch (TimeoutException) {
+                // 中-08: Discard poisoned pipe after timeout so abandoned async tasks cannot corrupt subsequent exchanges
+                DisposePipe();
+                throw;
+            }
         }
 
         public async Task<bool> StopAsync() {

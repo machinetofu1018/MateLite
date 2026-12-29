@@ -318,7 +318,10 @@ namespace MateLite.Core {
                             bool hasFps = pl.ContainsKey("fps") && TryExactNumber(pl["fps"], out curFps);
                             if (!curLim.HasValue || !hasFps) continue;
 
-                            if (!curLim.Value || Math.Abs(curFps - exactOutputFps) > 0.0001) {
+                            // 低-03: Require BOTH exact value AND integer JSON type when aligning capture FPS
+                            bool isExactIntMatch = (pl["fps"] is int && (int)pl["fps"] == exactOutputFps) ||
+                                (pl["fps"] is long && (long)pl["fps"] == exactOutputFps);
+                            if (!curLim.Value || !isExactIntMatch || Math.Abs(curFps - exactOutputFps) > 0.0001) {
                                 pl["fpsLimit"] = true;
                                 pl["fps"] = exactOutputFps;
                                 srcChanged = true;
@@ -350,8 +353,8 @@ namespace MateLite.Core {
             if (!skipProcessCheck && IsMateRunning())
                 throw new Exception("请先完全退出「抖音直播伴侣」，再执行配置还原。");
             string appData = customAppData ?? AppPaths.MateAppData;
-            int n = BackupStore.RestoreLatestSnapshot(Scope, appData);
-            return n == 0 ? "没有可还原的伴侣操作快照。" : string.Format("已还原最近一次优化前的 {0} 个伴侣配置文件。", n);
+            var res = BackupStore.RestoreLatestSnapshot(Scope, appData);
+            return res.FilesRestored == 0 ? "没有可还原的伴侣操作快照。" : string.Format("已还原最近一次优化前的 {0} 个伴侣配置文件。", res.FilesRestored);
         }
 
         public static string SafeLaunchSequence(bool useLive2D, bool forceVtsWindow720p = true) {
@@ -359,14 +362,19 @@ namespace MateLite.Core {
             if (useLive2D && !AppPaths.IsProcessRunning("VTube Studio")) {
                 string vtsExe = AppPaths.FindVtsExe();
                 if (!string.IsNullOrEmpty(vtsExe)) {
-                    string vtsArgs = forceVtsWindow720p
-                        ? "-nosteam -screen-fullscreen 0 -screen-width 1280 -screen-height 720"
-                        : "-nosteam";
+                    string vtsArgs = "-nosteam";
+                    int tw = 1280, th = 720;
+                    if (forceVtsWindow720p) {
+                        // 中-05: Compute proportional target size consistently with VtsOptimizer & SystemTuner
+                        var winInfo = SystemTuner.InspectVtsUnityWindow();
+                        SystemTuner.ComputeTargetVtsWindow720p(winInfo.Width, winInfo.Height, out tw, out th);
+                        vtsArgs = string.Format("-nosteam -screen-fullscreen 0 -screen-width {0} -screen-height {1}", tw, th);
+                    }
                     Process.Start(new ProcessStartInfo(vtsExe, vtsArgs) {
                         WorkingDirectory = Path.GetDirectoryName(vtsExe),
                         UseShellExecute = true
                     });
-                    notes.Add(forceVtsWindow720p ? "已按窗口化 720p 启动 VTube Studio" : "已先启动 VTube Studio");
+                    notes.Add(forceVtsWindow720p ? string.Format("已按窗口化 {0}×{1} 启动 VTube Studio", tw, th) : "已先启动 VTube Studio");
                     System.Threading.Thread.Sleep(2500);
                 }
             }

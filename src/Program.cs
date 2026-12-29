@@ -10,9 +10,9 @@ using MateLite.UI;
 
 [assembly: AssemblyTitle("伴侣轻跑 · MateLite")]
 [assembly: AssemblyProduct("MateLite")]
-[assembly: AssemblyVersion("0.6.4.0")]
-[assembly: AssemblyFileVersion("0.6.4.0")]
-[assembly: AssemblyInformationalVersion("0.6.4-preview")]
+[assembly: AssemblyVersion("0.6.5.0")]
+[assembly: AssemblyFileVersion("0.6.5.0")]
+[assembly: AssemblyInformationalVersion("0.6.5-preview")]
 
 namespace MateLite {
     public static class Program {
@@ -35,7 +35,6 @@ namespace MateLite {
                     return 0;
                 }
 
-                // H-R01: Separate worker inherited root (--worker-root) from --test mode
                 if (args.Length >= 3 && args[0] == "--worker") {
                     string workerRoot = GetArgValue(args, "--worker-root");
                     if (!string.IsNullOrWhiteSpace(workerRoot)) AppPaths.SetIsolatedRoot(workerRoot);
@@ -47,19 +46,24 @@ namespace MateLite {
 
                 bool testMode = args.Contains("--test");
                 if (testMode) {
-                    // H-R01: --test ALWAYS uses a brand-new random temp root strictly disjoint from production LocalRoot!
                     string prodRoot = AppPaths.ProductionLocalRoot;
-                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite064TestRoot_" + Guid.NewGuid().ToString("N"));
+                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite065TestRoot_" + Guid.NewGuid().ToString("N"));
                     if (AppPaths.PathsOverlap(isolatedTestRoot, prodRoot))
                         throw new InvalidOperationException("测试目录不得与正式数据目录重合或包含。");
                     Directory.CreateDirectory(isolatedTestRoot);
                     AppPaths.SetIsolatedRoot(isolatedTestRoot);
 
-                    // L-R01: Explicit --out dir or isolated output subfolder under testRoot (never pollutes arbitrary CWD)
+                    // 中-09 & 低-01: Reject reparse points/overlaps for --out, and keep default report dir OUTSIDE deleted isolatedTestRoot!
                     string outArg = GetArgValue(args, "--out");
-                    testOutputDir = !string.IsNullOrWhiteSpace(outArg) && !AppPaths.PathsOverlap(outArg, prodRoot)
-                        ? Path.GetFullPath(outArg)
-                        : Path.Combine(isolatedTestRoot, "out");
+                    if (!string.IsNullOrWhiteSpace(outArg)) {
+                        string resolvedOut = Path.GetFullPath(outArg);
+                        if (AppPaths.PathsOverlap(resolvedOut, prodRoot) || AppPaths.HasReparsePointInPath(resolvedOut))
+                            throw new InvalidOperationException("测试输出目录与正式目录重合或包含符号链接/联接，已拒绝。");
+                        testOutputDir = resolvedOut;
+                    } else {
+                        testOutputDir = Path.Combine(Path.GetTempPath(),
+                            "MateLite065Report_" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                    }
                     Directory.CreateDirectory(testOutputDir);
                 }
 
@@ -112,7 +116,7 @@ namespace MateLite {
                     string failPath = !string.IsNullOrEmpty(testOutputDir) ? Path.Combine(testOutputDir, "test-failure.txt") : Path.Combine(Path.GetTempPath(), "matelite-test-failure.txt");
                     try { File.WriteAllText(failPath, ex.ToString()); } catch { }
                 } else {
-                    MessageBox.Show(ex.Message, "伴侣轻跑 0.6.4", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show(ex.Message, "伴侣轻跑 0.6.5", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
                 return 1;
             } finally {

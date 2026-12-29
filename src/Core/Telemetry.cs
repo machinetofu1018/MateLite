@@ -518,7 +518,7 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), new UTF8Encoding(false));
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 0.6.4 预览版  ·  60 秒验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6.5 预览版  ·  60 秒验证报告");
             sb.AppendLine("==============================================");
             sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（含混跑）" : (summary.HadStreamAppSwitch ? "（期间有程序切换/退出）" : "")) + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
             sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  CPU 覆盖率：{3:F0}%  |  GPU 3D 覆盖率：{4:F0}%",

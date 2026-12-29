@@ -1,17 +1,36 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Shapes;
 using MateLite.Core;
 
 namespace MateLite.UI {
+    /// <summary>
+    /// Tabbed 01-04 configuration page: eliminates long vertical scrolling by letting users switch directly between sections.
+    /// </summary>
     public sealed class TunePage {
-        public ScrollViewer Root { get; private set; }
+        public Grid Root { get; private set; }
         readonly MainWindow host;
 
-        TextBlock mateAuditText, vtsAuditText, sysAuditText;
+        readonly Border[] tabCards = new Border[4];
+        readonly Button[] tabBtns = new Button[4];
+        readonly Border[] tabAccents = new Border[4];
+        readonly TextBlock[] tabTitles = new TextBlock[4];
+        readonly TextBlock[] tabSubtitles = new TextBlock[4];
+        readonly Ellipse[] tabDots = new Ellipse[4];
+        ScrollViewer tabScroller;
+        int activeTab = 0;
+
+        TextBlock mateAuditText, vtsAuditText, sysAuditText, obsAuditText;
+        Border obsAuditWell;
         Button gameModeBtn;
         ComboBox camResBox;
         bool loading;
+        bool debugMode;
+
+        public int ActiveTab { get { return activeTab; } }
 
         public TunePage(MainWindow owner) {
             host = owner;
@@ -20,10 +39,14 @@ namespace MateLite.UI {
         }
 
         void Build() {
-            var page = new StackPanel { Margin = new Thickness(26, 16, 26, 24) };
+            Root = new Grid { Background = Theme.Brush(Theme.Bg) };
+            Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // Header
-            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
+            // Fixed Top Header + 01-04 Segmented Tab Bar
+            var topChrome = new StackPanel { Margin = new Thickness(26, 16, 26, 10) };
+
+            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var refreshBtn = Theme.ActionButton("刷新体检", Theme.CardAltBg, Theme.InkSoft, RefreshAudits, 13, 8);
             refreshBtn.Margin = new Thickness(0, 0, 8, 0);
@@ -38,13 +61,66 @@ namespace MateLite.UI {
 
             var titleBox = new StackPanel();
             titleBox.Children.Add(Theme.Text("核心优化配置", 22, Theme.Ink, true));
-            titleBox.Children.Add(Theme.Text("逐项可选、按批次留存字节级快照与校验和，随时按事务还原（实际收益以本机实测为准）", 12, Theme.Muted));
+            titleBox.Children.Add(Theme.Text("按模块分页切换 · 逐项可选 · 字节级快照校验与可逆还原", 12, Theme.Muted));
             top.Children.Add(titleBox);
-            page.Children.Add(top);
+            topChrome.Children.Add(top);
 
+            // 01 - 04 Horizontal Segmented Tabs
+            var tabBar = new UniformGrid { Columns = 4 };
+            string[] nums = { "01", "02", "03", "04" };
+            string[] names = { "核心隔离与限速", "抖音伴侣瘦身", "VTube Studio", "系统调优" };
+            string[] subs = { "实时生效 · 无需重启", "编码与合成瘦身", "Live2D 降载与窗口", "Windows 环境体检" };
+            string[] dotHex = { Theme.Emerald, Theme.Cyan, Theme.Amber, Theme.Indigo };
+
+            for (int i = 0; i < 4; i++) {
+                int idx = i;
+                var inner = new DockPanel();
+                var accent = new Border { Height = 2.5, CornerRadius = new CornerRadius(1.5), Background = Brushes.Transparent, Margin = new Thickness(0, 8, 0, 0) };
+                tabAccents[i] = accent;
+                DockPanel.SetDock(accent, Dock.Bottom);
+                inner.Children.Add(accent);
+
+                var rowTop = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var numBadge = Theme.Mono(nums[i], 11.5, dotHex[i], true);
+                numBadge.Margin = new Thickness(0, 0, 7, 0);
+                rowTop.Children.Add(numBadge);
+                var titleEl = Theme.Text(names[i], 13.5, Theme.InkSoft, true);
+                tabTitles[i] = titleEl;
+                rowTop.Children.Add(titleEl);
+                var dot = new Ellipse { Width = 6, Height = 6, Fill = Theme.Brush(dotHex[i]), Margin = new Thickness(7, 1, 0, 0) };
+                tabDots[i] = dot;
+                rowTop.Children.Add(dot);
+
+                var contentStack = new StackPanel();
+                contentStack.Children.Add(rowTop);
+                var subEl = Theme.Text(subs[i], 11, Theme.Subtle);
+                subEl.Margin = new Thickness(0, 3, 0, 0);
+                tabSubtitles[i] = subEl;
+                contentStack.Children.Add(subEl);
+                inner.Children.Add(contentStack);
+
+                var b = new Button {
+                    Content = inner,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(14, 10, 14, 8),
+                    Margin = new Thickness(i == 0 ? 0 : 5, 0, i == 3 ? 0 : 5, 0),
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    BorderThickness = new Thickness(1),
+                    Template = BuildTabTemplate()
+                };
+                b.Click += delegate { SelectTab(idx); };
+                tabBtns[i] = b;
+                tabBar.Children.Add(b);
+            }
+            topChrome.Children.Add(tabBar);
+            Grid.SetRow(topChrome, 0);
+            Root.Children.Add(topChrome);
+
+            // Body deck inside ScrollViewer (only 1 card visible at a time!)
+            var deckHost = new Grid { Margin = new Thickness(26, 4, 26, 24) };
             CheckBox dummy;
 
-            // Card 1: CPU Core Isolation
+            // Tab 01: CPU Core Isolation
             var c1 = new StackPanel();
             c1.Children.Add(SectionHeader("01  多核 CPU 软隔离与 Electron 网页限速", "实时生效 · 无需重启", Theme.EmeraldSoft, Theme.Emerald));
             c1.Children.Add(Theme.SettingRow(
@@ -72,15 +148,16 @@ namespace MateLite.UI {
                 "关闭时仅在选定游戏处于前台才触发隔离；开启后切离伴侣窗口即保持隔离。",
                 "触发条件", Theme.WellBg, Theme.Muted,
                 host.Config.IsolateAlways, v => SavePolicy(c => c.IsolateAlways = v), out dummy));
-            page.Children.Add(Theme.Card(c1));
+            tabCards[0] = Theme.Card(c1, 20, 18);
+            deckHost.Children.Add(tabCards[0]);
 
-            // Card 2: Douyin Live Companion
+            // Tab 02: Douyin Live Companion
             var c2 = new StackPanel();
             c2.Children.Add(SectionHeader("02  抖音直播伴侣 · 编码与合成瘦身", "动态适配版本 · 退出伴侣后应用", Theme.CyanSoft, Theme.Cyan));
             mateAuditText = Theme.Mono("正在读取直播伴侣配置…", 11.5, Theme.InkSoft);
             mateAuditText.LineHeight = 20;
             var auditWell2 = Theme.Card(mateAuditText, 12, 9, Theme.WellBg, Theme.BorderSoft);
-            auditWell2.Margin = new Thickness(0, 4, 0, 10);
+            auditWell2.Margin = new Thickness(0, 4, 0, 12);
             c2.Children.Add(auditWell2);
 
             c2.Children.Add(Theme.SettingRow(
@@ -99,17 +176,18 @@ namespace MateLite.UI {
                 "捕获对齐", Theme.WellBg, Theme.InkSoft,
                 host.Config.AlignCapture60, v => SavePolicy(c => c.AlignCapture60 = v), out dummy));
 
-            var b2 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-            var applyMate = Theme.ActionButton("应用伴侣优化", Theme.CyanSoft, Theme.Cyan, ApplyMateOnly, 14, 7);
+            var b2 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            var applyMate = Theme.ActionButton("应用伴侣优化", Theme.CyanSoft, Theme.Cyan, ApplyMateOnly, 14, 8);
             applyMate.Margin = new Thickness(0, 0, 10, 0);
             b2.Children.Add(applyMate);
-            b2.Children.Add(Theme.ActionButton("还原伴侣原配置", Theme.WellBg, Theme.Muted, RestoreMateOnly, 14, 7));
+            b2.Children.Add(Theme.ActionButton("还原伴侣原配置", Theme.WellBg, Theme.Muted, RestoreMateOnly, 14, 8));
             c2.Children.Add(b2);
-            page.Children.Add(Theme.Card(c2));
+            tabCards[1] = Theme.Card(c2, 20, 18);
+            deckHost.Children.Add(tabCards[1]);
 
-            // Card 3: VTS & NVIDIA Face Tracking
+            // Tab 03: VTS & NVIDIA Face Tracking
             var c3 = new StackPanel();
-            c3.Children.Add(SectionHeader("03  VTube Studio & NVIDIA 面捕配置", "退出 VTS 后应用 · 效果以实测为准", Theme.AmberSoft, Theme.Amber));
+            c3.Children.Add(SectionHeader("03  VTube Studio & NVIDIA 面捕配置", "退出 VTS 后应用 · 文件与注册表联合事务", Theme.AmberSoft, Theme.Amber));
             vtsAuditText = Theme.Mono("正在读取 VTube Studio 配置…", 11.5, Theme.InkSoft);
             vtsAuditText.LineHeight = 20;
             var auditWell3 = Theme.Card(vtsAuditText, 12, 9, Theme.WellBg, Theme.BorderSoft);
@@ -118,7 +196,7 @@ namespace MateLite.UI {
 
             c3.Children.Add(Theme.SettingRow(
                 "关闭 VTS 高 GPU 优先级（Config_SetGPUPriority）",
-                "取消 VTS 向显卡请求的高调度优先级，应用后请通过 60 秒对比核实游戏帧时间变化。",
+                "取消 VTS 向显卡请求的高调度优先级，减少与游戏渲染队列争抢。",
                 "GPU 优先级", Theme.RoseSoft, Theme.Rose,
                 host.Config.DisableVtsGpuPriority, v => SavePolicy(c => c.DisableVtsGpuPriority = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
@@ -132,13 +210,13 @@ namespace MateLite.UI {
                 "追踪档位", Theme.WellBg, Theme.InkSoft,
                 host.Config.LowerVtsTrackingQuality, v => SavePolicy(c => c.LowerVtsTrackingQuality = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "强制 VTS 窗口化 1280×720（同步托管 Unity 全屏注册表）",
-                "同时调整 vts_config.json 与 Unity 注册表（退出全屏改窗口化 1280×720），避免每次打开自动 2K 全屏渲染。",
+                "强制 VTS 窗口化 720p（同步托管 Unity 全屏注册表）",
+                "等比缩至 720p 上限并退出 Unity 全屏模式，避免每次打开自动 2K 全屏渲染。",
                 "消除 2K 全屏", Theme.CyanSoft, Theme.Cyan,
                 host.Config.LimitVtsWindow720p, v => SavePolicy(c => c.LimitVtsWindow720p = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
                 "单模型遮罩显存 8K/256 → 4K/64（需有效日志峰值 ≤ 64）",
-                "仅当 VTS 日志确有记录且峰值 ≤ 64 时才安全压缩；缺失日志时自动跳过，绝不盲改。",
+                "仅当 VTS 日志确有记录且峰值 ≤ 64 时才安全压缩；缺失日志时自动跳过。",
                 "省显存", Theme.WellBg, Theme.InkSoft,
                 host.Config.CompressVtsMask64, v => SavePolicy(c => c.CompressVtsMask64 = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
@@ -148,16 +226,16 @@ namespace MateLite.UI {
                 host.Config.DisableUnusedVtsMicRecord, v => SavePolicy(c => c.DisableUnusedVtsMicRecord = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
                 "由轻跑托管并开启 Spout2 透明直通（关闭此项则保留原设置不动）",
-                "伴侣底层已内置 SpoutPlugin.dll；仅在开启本开关时写入 Config_Spout_On=true，绝不擅自关闭已有 Spout。",
+                "伴侣底层已内置 SpoutPlugin.dll；仅在开启本开关时写入 Config_Spout_On=true。",
                 "零冲突透明", Theme.IndigoSoft, Theme.Indigo,
                 host.Config.ManageVtsSpout && host.Config.EnableVtsSpout, v => SavePolicy(c => { c.ManageVtsSpout = v; c.EnableVtsSpout = v; }), out dummy));
 
-            var resRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var resRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
             var b3 = new StackPanel { Orientation = Orientation.Horizontal };
-            var applyVts = Theme.ActionButton("应用 VTS 降载", Theme.AmberSoft, Theme.Amber, ApplyVtsOnly, 14, 7);
+            var applyVts = Theme.ActionButton("应用 VTS 降载", Theme.AmberSoft, Theme.Amber, ApplyVtsOnly, 14, 8);
             applyVts.Margin = new Thickness(0, 0, 10, 0);
             b3.Children.Add(applyVts);
-            b3.Children.Add(Theme.ActionButton("还原 VTS 原配置", Theme.WellBg, Theme.Muted, RestoreVtsOnly, 14, 7));
+            b3.Children.Add(Theme.ActionButton("还原 VTS 原配置", Theme.WellBg, Theme.Muted, RestoreVtsOnly, 14, 8));
             DockPanel.SetDock(b3, Dock.Left);
             resRow.Children.Add(b3);
 
@@ -177,27 +255,80 @@ namespace MateLite.UI {
             resPick.Children.Add(camResBox);
             resRow.Children.Add(resPick);
             c3.Children.Add(resRow);
-            page.Children.Add(Theme.Card(c3));
+            tabCards[2] = Theme.Card(c3, 20, 18);
+            deckHost.Children.Add(tabCards[2]);
 
-            // Card 4: Windows System Health & OBS Parity
+            // Tab 04: Windows System Health (+ OBS Parity in Debug Mode ONLY)
             var c4 = new StackPanel();
-            c4.Children.Add(SectionHeader("04  Windows 直播环境与 OBS 参数基线", "系统级体检", Theme.WellBg, Theme.Cyan));
+            c4.Children.Add(SectionHeader("04  Windows 直播环境调优", "系统级体检", Theme.WellBg, Theme.Cyan));
             sysAuditText = Theme.Mono("正在检测系统环境…", 11.5, Theme.InkSoft);
-            sysAuditText.LineHeight = 20;
-            var auditWell4 = Theme.Card(sysAuditText, 12, 9, Theme.WellBg, Theme.BorderSoft);
-            auditWell4.Margin = new Thickness(0, 4, 0, 10);
+            sysAuditText.LineHeight = 22;
+            var auditWell4 = Theme.Card(sysAuditText, 14, 11, Theme.WellBg, Theme.BorderSoft);
+            auditWell4.Margin = new Thickness(0, 4, 0, 12);
             c4.Children.Add(auditWell4);
-            var b4 = new StackPanel { Orientation = Orientation.Horizontal };
-            gameModeBtn = Theme.ActionButton("一键开启 Windows 游戏模式", Theme.EmeraldSoft, Theme.Emerald, ToggleGameMode, 14, 7);
+
+            var b4 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            gameModeBtn = Theme.ActionButton("一键开启 Windows 游戏模式", Theme.EmeraldSoft, Theme.Emerald, ToggleGameMode, 14, 8);
             b4.Children.Add(gameModeBtn);
             c4.Children.Add(b4);
-            page.Children.Add(Theme.Card(c4));
 
-            Root = Theme.DarkScroll(page);
+            var obsBox = new StackPanel();
+            obsBox.Children.Add(Theme.Text("OBS 基准参数对照（调试模式）", 12.5, Theme.Cyan, true));
+            obsAuditText = Theme.Mono("正在读取 OBS 配置…", 11.5, Theme.Muted);
+            obsAuditText.Margin = new Thickness(0, 5, 0, 0);
+            obsBox.Children.Add(obsAuditText);
+            obsAuditWell = Theme.Card(obsBox, 14, 10, Theme.WellBg, Theme.BorderSoft);
+            obsAuditWell.Margin = new Thickness(0);
+            obsAuditWell.Visibility = Visibility.Collapsed;
+            c4.Children.Add(obsAuditWell);
+
+            tabCards[3] = Theme.Card(c4, 20, 18);
+            deckHost.Children.Add(tabCards[3]);
+
+            tabScroller = Theme.DarkScroll(deckHost);
+            Grid.SetRow(tabScroller, 1);
+            Root.Children.Add(tabScroller);
+
+            SelectTab(0);
+        }
+
+        static ControlTemplate BuildTabTemplate() {
+            var tpl = new ControlTemplate(typeof(Button));
+            var bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+            return tpl;
+        }
+
+        public void SelectTab(int index) {
+            if (index < 0 || index >= 4) index = 0;
+            activeTab = index;
+            for (int i = 0; i < 4; i++) {
+                bool on = (i == index);
+                tabCards[i].Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                tabBtns[i].Background = Theme.Brush(on ? Theme.CardAltBg : Theme.CardBg);
+                tabBtns[i].BorderBrush = Theme.Brush(on ? Theme.Cyan : Theme.BorderSoft);
+                tabTitles[i].Foreground = Theme.Brush(on ? Theme.Ink : Theme.InkSoft);
+                tabAccents[i].Background = on ? Theme.Brush(Theme.Cyan) : Brushes.Transparent;
+            }
+            if (tabScroller != null) tabScroller.ScrollToTop();
+        }
+
+        public void SetDebugMode(bool enabled) {
+            debugMode = enabled;
+            if (obsAuditWell != null) obsAuditWell.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            if (tabTitles[3] != null) tabTitles[3].Text = enabled ? "系统与 OBS 基准" : "系统调优";
+            if (tabSubtitles[3] != null) tabSubtitles[3].Text = enabled ? "环境体检与 OBS 对照" : "Windows 环境体检";
         }
 
         static DockPanel SectionHeader(string title, string badgeText, string badgeBg, string badgeFg) {
-            var d = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var d = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var b = Theme.Pill(badgeText, badgeBg, badgeFg, 11);
             DockPanel.SetDock(b, Dock.Right);
             d.Children.Add(b);
@@ -246,35 +377,40 @@ namespace MateLite.UI {
                     : "未检测到 VTube Studio（普通游戏直播无需关注）。";
 
                 var s = SystemTuner.Inspect();
-                sysAuditText.Text = string.Format("Windows 游戏模式：{0} · HAGS：{1} · GameDVR：{2}\n电源计划：{3} · 伴侣 SpoutPlugin：{4}\n{5}",
+                sysAuditText.Text = string.Format("Windows 游戏模式：{0} · HAGS：{1} · GameDVR：{2}\n电源计划：{3} · 伴侣 SpoutPlugin：{4}",
                     !s.GameModeKnown ? "查询失败" : (s.GameModeOn ? "已开启" : "已关闭（建议开启）"),
                     s.HagsState, s.GameDvrState,
-                    s.PowerPlan, s.MateSpoutAvailable ? "已内置" : "未检测到", s.ObsBaseline);
+                    s.PowerPlan, s.MateSpoutAvailable ? "已内置" : "未检测到");
+                obsAuditText.Text = s.ObsBaseline;
+
                 gameModeBtn.Content = s.GameModeOn ? "Windows 游戏模式已开启（点击关闭）" : "一键开启 Windows 游戏模式";
                 gameModeBtn.Background = Theme.Brush(s.GameModeOn ? Theme.WellBg : Theme.EmeraldSoft);
                 gameModeBtn.Foreground = Theme.Brush(s.GameModeOn ? Theme.Muted : Theme.Emerald);
             } finally { loading = false; }
         }
 
-        void ApplyMateOnly() { string msg = MateOptimizer.Apply(host.Config); RefreshAudits(); host.ShowToast("伴侣配置已更新", msg, false); }
-        void RestoreMateOnly() { string msg = MateOptimizer.RestoreLatest(); RefreshAudits(); host.ShowToast("伴侣配置已还原", msg, false); }
-        void ApplyVtsOnly() { string msg = VtsOptimizer.Apply(host.Config); RefreshAudits(); host.ShowToast("VTS 配置已更新", msg, false); }
-        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreLatest(); RefreshAudits(); host.ShowToast("VTS 配置已还原", msg, false); }
+        void ApplyMateOnly() { string msg = MateOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("伴侣配置操作完成", msg, false); }
+        void RestoreMateOnly() { string msg = MateOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("伴侣配置还原完成", msg, false); }
+        void ApplyVtsOnly() { string msg = VtsOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("VTS 配置操作完成", msg, false); }
+        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("VTS 配置还原完成", msg, false); }
         void ToggleGameMode() {
             bool cur = SystemTuner.ReadGameMode();
             SystemTuner.SetGameMode(!cur, true);
             RefreshAudits();
+            host.Home.RefreshCleanOverview();
             host.ShowToast("系统设置已更新", !cur ? "已开启 Windows 游戏模式（已记录原注册表状态）。" : "已关闭 Windows 游戏模式。", false);
         }
         void ApplyEverything() {
             string msg = BatchOptimizer.ApplyAll(host.Config);
             RefreshAudits();
-            host.ShowToast("全部推荐优化已原子提交", msg, false);
+            host.Home.RefreshCleanOverview();
+            host.ShowToast("批量优化执行完成", msg, false);
         }
         void RestoreEverything() {
             string msg = BatchOptimizer.RestoreAll();
             RefreshAudits();
-            host.ShowToast("已执行全部原子还原", msg, false);
+            host.Home.RefreshCleanOverview();
+            host.ShowToast("还原操作执行完成", msg, false);
         }
     }
 }
