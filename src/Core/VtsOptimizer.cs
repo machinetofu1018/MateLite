@@ -39,11 +39,9 @@ namespace MateLite.Core {
         public const string Scope = "vts";
         static readonly string[] AllowedWebcamResolutions = { "1280 x 720", "640 x 480" };
 
-        // M-R13: Strict explicit settings array whitelist
+        // Official VTube Studio vts_config.json typed setting array sections (verified on live config)
         static readonly HashSet<string> KnownSettingArrays = new HashSet<string>(StringComparer.Ordinal) {
-            "FileSettings", "SavedSettings", "Settings", "SavedConfig",
-            "StringSettings", "IntSettings", "BoolSettings", "FloatSettings",
-            "ConfigString", "ConfigInt", "ConfigBool", "ConfigFloat"
+            "StringData", "IntData", "FloatData", "BoolData"
         };
 
         public static bool IsVtsRunning() {
