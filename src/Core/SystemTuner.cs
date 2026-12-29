@@ -8,10 +8,13 @@ using Microsoft.Win32;
 
 namespace MateLite.Core {
     public sealed class GameModeBackup {
+        public int SchemaVersion = 1;
         public bool AutoExisted;
         public int AutoValue;
+        public int AutoKind = (int)RegistryValueKind.DWord;
         public bool AllowExisted;
         public int AllowValue;
+        public int AllowKind = (int)RegistryValueKind.DWord;
     }
 
     public sealed class SystemHealthReport {
@@ -44,10 +47,7 @@ namespace MateLite.Core {
             return r;
         }
 
-        public static bool ReadGameMode() {
-            bool known;
-            return ReadGameMode(out known);
-        }
+        public static bool ReadGameMode() { bool k; return ReadGameMode(out k); }
 
         public static bool ReadGameMode(out bool known) {
             known = false;
@@ -56,31 +56,32 @@ namespace MateLite.Core {
                     if (key == null) { known = true; return true; }
                     object val = key.GetValue("AutoGameModeEnabled");
                     known = true;
-                    if (val == null) return true;
-                    return Convert.ToInt32(val) != 0;
+                    return val == null || Convert.ToInt32(val) != 0;
                 }
-            } catch {
-                known = false;
-                return false;
-            }
+            } catch { known = false; return false; }
         }
 
         public static GameModeBackup CaptureGameModeState() {
-            var b = new GameModeBackup();
+            var b = new GameModeBackup { SchemaVersion = 1 };
             using (var key = Registry.CurrentUser.OpenSubKey(GameBarKey)) {
                 if (key != null) {
                     object v1 = key.GetValue("AutoGameModeEnabled");
-                    if (v1 != null) { b.AutoExisted = true; b.AutoValue = Convert.ToInt32(v1); }
+                    if (v1 != null) {
+                        b.AutoExisted = true;
+                        b.AutoValue = Convert.ToInt32(v1);
+                        b.AutoKind = (int)key.GetValueKind("AutoGameModeEnabled");
+                    }
                     object v2 = key.GetValue("AllowAutoGameMode");
-                    if (v2 != null) { b.AllowExisted = true; b.AllowValue = Convert.ToInt32(v2); }
+                    if (v2 != null) {
+                        b.AllowExisted = true;
+                        b.AllowValue = Convert.ToInt32(v2);
+                        b.AllowKind = (int)key.GetValueKind("AllowAutoGameMode");
+                    }
                 }
             }
             return b;
         }
 
-        /// <summary>
-        /// Writes both GameMode values atomically with immediate rollback of the first value if the second fails (fixes 高-08).
-        /// </summary>
         public static GameModeBackup SetGameMode(bool enabled, bool recordStandaloneBackup = true) {
             var original = CaptureGameModeState();
             if (recordStandaloneBackup && !File.Exists(GameModeBackupFile)) {
@@ -98,7 +99,6 @@ namespace MateLite.Core {
                     firstWritten = true;
                     key.SetValue("AllowAutoGameMode", target, RegistryValueKind.DWord);
                 }
-                // Verify both values read back as expected
                 var after = CaptureGameModeState();
                 if (!after.AutoExisted || after.AutoValue != target || !after.AllowExisted || after.AllowValue != target)
                     throw new IOException("游戏模式注册表回读验证不一致。");
@@ -114,26 +114,49 @@ namespace MateLite.Core {
             }
         }
 
+        /// <summary>
+        /// Validates schema, preserves original RegistryValueKind, and rolls back first value if second fails (fixes M-R11).
+        /// </summary>
         public static void ApplyGameModeStateVerified(GameModeBackup snap) {
-            if (snap == null) return;
-            using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
-                if (key == null) throw new Exception("无法打开 GameBar 注册表项进行还原。");
-                if (snap.AutoExisted) key.SetValue("AutoGameModeEnabled", snap.AutoValue, RegistryValueKind.DWord);
-                else key.DeleteValue("AutoGameModeEnabled", false);
+            if (snap == null || snap.SchemaVersion != 1)
+                throw new InvalidDataException("游戏模式备份结构无效或版本缺失，已拒绝还原。");
 
-                if (snap.AllowExisted) key.SetValue("AllowAutoGameMode", snap.AllowValue, RegistryValueKind.DWord);
-                else key.DeleteValue("AllowAutoGameMode", false);
-            }
-            var verify = CaptureGameModeState();
-            if (verify.AutoExisted != snap.AutoExisted || (snap.AutoExisted && verify.AutoValue != snap.AutoValue) ||
-                verify.AllowExisted != snap.AllowExisted || (snap.AllowExisted && verify.AllowValue != snap.AllowValue)) {
-                throw new IOException("游戏模式注册表还原后回读验证失败。");
+            var preRestore = CaptureGameModeState();
+            bool firstRestored = false;
+            try {
+                using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
+                    if (key == null) throw new Exception("无法打开 GameBar 注册表项进行还原。");
+                    if (snap.AutoExisted) key.SetValue("AutoGameModeEnabled", snap.AutoValue, (RegistryValueKind)snap.AutoKind);
+                    else key.DeleteValue("AutoGameModeEnabled", false);
+                    firstRestored = true;
+
+                    if (snap.AllowExisted) key.SetValue("AllowAutoGameMode", snap.AllowValue, (RegistryValueKind)snap.AllowKind);
+                    else key.DeleteValue("AllowAutoGameMode", false);
+                }
+                var verify = CaptureGameModeState();
+                if (verify.AutoExisted != snap.AutoExisted || (snap.AutoExisted && verify.AutoValue != snap.AutoValue) ||
+                    verify.AllowExisted != snap.AllowExisted || (snap.AllowExisted && verify.AllowValue != snap.AllowValue)) {
+                    throw new IOException("游戏模式注册表还原后回读验证失败。");
+                }
+            } catch {
+                if (firstRestored) {
+                    try {
+                        using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
+                            if (key != null) {
+                                if (preRestore.AutoExisted) key.SetValue("AutoGameModeEnabled", preRestore.AutoValue, (RegistryValueKind)preRestore.AutoKind);
+                                else key.DeleteValue("AutoGameModeEnabled", false);
+                            }
+                        }
+                    } catch { }
+                }
+                throw;
             }
         }
 
         public static bool RestoreGameModeBackup() {
             if (!File.Exists(GameModeBackupFile)) return false;
-            var snap = new JavaScriptSerializer().Deserialize<GameModeBackup>(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
+            string raw = File.ReadAllText(GameModeBackupFile, Encoding.UTF8);
+            var snap = new JavaScriptSerializer().Deserialize<GameModeBackup>(raw);
             ApplyGameModeStateVerified(snap);
             File.Delete(GameModeBackupFile);
             return true;
@@ -156,10 +179,8 @@ namespace MateLite.Core {
                 string logDir = Path.Combine(AppPaths.ObsAppData, "logs");
                 if (Directory.Exists(logDir)) {
                     var latest = new DirectoryInfo(logDir).GetFiles("*.txt").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
-                    if (latest != null) {
-                        string txt = File.ReadAllText(latest.FullName);
-                        if (txt.Contains("Hardware-Accelerated GPU Scheduling enabled")) return "已开启（由系统日志确认）";
-                    }
+                    if (latest != null && File.ReadAllText(latest.FullName).Contains("Hardware-Accelerated GPU Scheduling enabled"))
+                        return "已开启（由系统日志确认）";
                 }
             } catch { }
             return "未知（未在注册表显式配置）";
@@ -192,18 +213,22 @@ namespace MateLite.Core {
             return "未知";
         }
 
+        /// <summary>
+        /// Parses INI sections cleanly, distinguishes confirmed active vs inferred profile, and reads actual Output Mode (fixes L-R04).
+        /// </summary>
         static string ReadObsBaseline() {
             try {
                 string profRoot = Path.Combine(AppPaths.ObsAppData, @"basic\profiles");
                 if (!Directory.Exists(profRoot)) return "未检测到 OBS 配置";
+
                 string activeDir = null;
+                bool confirmedActive = false;
                 string globalIni = Path.Combine(AppPaths.ObsAppData, "global.ini");
                 if (File.Exists(globalIni)) {
-                    string g = File.ReadAllText(globalIni, Encoding.UTF8);
-                    string profDirName = MatchIni(g, "ProfileDir");
+                    string profDirName = ReadIniSectionKey(File.ReadAllText(globalIni, Encoding.UTF8), "Basic", "ProfileDir");
                     if (!string.IsNullOrEmpty(profDirName)) {
                         string candidate = Path.Combine(profRoot, profDirName);
-                        if (Directory.Exists(candidate)) activeDir = candidate;
+                        if (Directory.Exists(candidate)) { activeDir = candidate; confirmedActive = true; }
                     }
                 }
                 if (activeDir == null) {
@@ -212,24 +237,47 @@ namespace MateLite.Core {
                         .FirstOrDefault();
                 }
                 if (activeDir == null) return "未检测到 OBS 配置文件";
+
                 string ini = Path.Combine(activeDir, "basic.ini");
                 if (!File.Exists(ini)) return "未检测到 OBS basic.ini";
                 string raw = File.ReadAllText(ini, Encoding.UTF8);
                 string profName = Path.GetFileName(activeDir);
-                string cx = MatchIni(raw, "OutputCX"), cy = MatchIni(raw, "OutputCY");
-                string fps = MatchIni(raw, "FPSCommon"), bitrate = MatchIni(raw, "VBitrate"), preset = MatchIni(raw, "NVENCPreset2");
+                string cx = ReadIniSectionKey(raw, "Video", "OutputCX");
+                string cy = ReadIniSectionKey(raw, "Video", "OutputCY");
+                string fpsType = ReadIniSectionKey(raw, "Video", "FPSType");
+                string fps = fpsType == "1" ? ReadIniSectionKey(raw, "Video", "FPSInt") : ReadIniSectionKey(raw, "Video", "FPSCommon");
+                string outMode = ReadIniSectionKey(raw, "Output", "Mode");
+                bool simple = string.IsNullOrEmpty(outMode) || string.Equals(outMode, "Simple", StringComparison.OrdinalIgnoreCase);
+                string enc = simple ? ReadIniSectionKey(raw, "SimpleOutput", "StreamEncoder") : ReadIniSectionKey(raw, "AdvOut", "Encoder");
+                string bitrate = simple ? ReadIniSectionKey(raw, "SimpleOutput", "VBitrate") : "见高级输出";
+                string preset = simple ? ReadIniSectionKey(raw, "SimpleOutput", "NVENCPreset2") : "见高级输出";
+
                 string res = (!string.IsNullOrEmpty(cx) && !string.IsNullOrEmpty(cy)) ? (cx + "×" + cy) : "未知";
-                return string.Format("OBS 活动配置[{0}]：{1} · {2} · {3} · NVENC {4}",
-                    profName, res,
+                return string.Format("OBS {0}[{1}]：{2} · {3} · 编码器 {4} · 码率 {5} · 预设 {6}",
+                    confirmedActive ? "活动配置" : "推测最近配置", profName, res,
                     string.IsNullOrEmpty(fps) ? "帧率未知" : fps + " FPS",
-                    string.IsNullOrEmpty(bitrate) ? "码率未知" : bitrate + " kbps",
+                    string.IsNullOrEmpty(enc) ? "未知" : enc,
+                    string.IsNullOrEmpty(bitrate) ? "未知" : bitrate,
                     string.IsNullOrEmpty(preset) ? "未知" : preset);
             } catch { return "读取 OBS 配置失败"; }
         }
 
-        static string MatchIni(string raw, string key) {
-            var m = Regex.Match(raw, "^" + Regex.Escape(key) + "=(.*)$", RegexOptions.Multiline);
-            return m.Success ? m.Groups[1].Value.Trim() : "";
+        static string ReadIniSectionKey(string raw, string section, string key) {
+            bool inSection = false;
+            foreach (string rawLine in raw.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)) {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
+                if (line.StartsWith("[") && line.EndsWith("]")) {
+                    inSection = string.Equals(line.Substring(1, line.Length - 2).Trim(), section, StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+                if (!inSection) continue;
+                int eq = line.IndexOf('=');
+                if (eq > 0 && string.Equals(line.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase)) {
+                    return line.Substring(eq + 1).Trim();
+                }
+            }
+            return "";
         }
     }
 }

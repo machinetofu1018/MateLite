@@ -29,7 +29,12 @@ namespace MateLite.UI {
             }
 
             public void PushGap() {
-                points.Add(new TimedPoint { Utc = DateTime.UtcNow, A = null, B = null });
+                DateTime now = DateTime.UtcNow;
+                if (points.Count == 0 || points[points.Count - 1].A.HasValue || points[points.Count - 1].B.HasValue) {
+                    points.Add(new TimedPoint { Utc = now, A = null, B = null });
+                }
+                DateTime cutoff = now.AddSeconds(-WindowSeconds - 4);
+                points.RemoveAll(p => p.Utc < cutoff);
             }
 
             public void Push(DateTime utc, double valA, double valB) {

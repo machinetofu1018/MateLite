@@ -6,6 +6,8 @@ using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,6 +52,7 @@ namespace MateLite.Core {
         public bool CpuSetDirty;
         public bool OriginalCpuSetsKnown;
         public uint[] OriginalCpuSetIds = new uint[0];
+        public uint[] AppliedCpuSetIds = new uint[0]; // M-R01: detect external modification before restoring
         public bool PriorityDirty;
         public uint OriginalPriorityClass = 0x20;
         public bool EcoDirty;
@@ -60,8 +63,9 @@ namespace MateLite.Core {
     public sealed class RecoveryReport {
         public int UnresolvedProcesses;
         public bool LedgerCorrupted;
+        public bool LedgerWriteFailed;
         public bool JobDisableFailed;
-        public bool IsClean { get { return UnresolvedProcesses == 0 && !LedgerCorrupted && !JobDisableFailed; } }
+        public bool IsClean { get { return UnresolvedProcesses == 0 && !LedgerCorrupted && !LedgerWriteFailed && !JobDisableFailed; } }
     }
 
     public sealed class NativeHandle : SafeHandleZeroOrMinusOneIsInvalid {
@@ -74,13 +78,12 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// WAL-backed CPU Core Isolation + Named Recoverable Job Object Rate Control.
-    /// Fixes 高-01..高-06, 中-01..中-05:
-    /// - Write-Ahead Recovery Ledger persisted BEFORE any process mutation; merges unresolved history without clobbering.
-    /// - Mutation immediately registers recovery responsibility even if post-write read-back fails.
-    /// - Named session-scoped Job Object allows cross-worker crash recovery of rate cap; tri-state rate tracking.
-    /// - Strict directory boundary, session ID, image path, and parent creation time validation.
-    /// - Architecture-safe UNICODE_STRING offset (IntPtr.Size) & fully async non-blocking StartAsync/StopAsync/SyncAsync.
+    /// Inverted Cross-Integrity Pipe + Cross-Process Mutex WAL + Named Recoverable Job Object (0.6.3).
+    /// - UI hosts NamedPipeServerStream (Medium Integrity); Admin/Standard Worker connects as client -> eliminates UAC Access Denied!
+    /// - Cross-process named Mutex protects WAL ledger reads/writes/recoveries (H-R03).
+    /// - Inherits preserved originals from unresolved WAL records instead of overwriting them (H-R02).
+    /// - Distinguishes OpenJobObject ERROR_FILE_NOT_FOUND(2) vs ERROR_ACCESS_DENIED(5) and queries initial Job state (H-R04).
+    /// - Always validates remaining WAL unresolved count before setting FullyRestored & Worker exit code (H-R05).
     /// </summary>
     public static class CoreIsolator {
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -103,17 +106,10 @@ namespace MateLite.Core {
         [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(SafeHandle h, int infoClass, IntPtr buf, int size, out int retLen);
 
         [StructLayout(LayoutKind.Sequential)]
-        struct PowerThrottling {
-            public uint Version;
-            public uint ControlMask;
-            public uint StateMask;
-        }
+        struct PowerThrottling { public uint Version; public uint ControlMask; public uint StateMask; }
 
         [StructLayout(LayoutKind.Sequential)]
-        struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-            public uint ControlFlags;
-            public uint CpuRate;
-        }
+        struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION { public uint ControlFlags; public uint CpuRate; }
 
         enum JobRateState { Disabled, Enabled, Unknown }
 
@@ -132,8 +128,6 @@ namespace MateLite.Core {
         const uint JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1;
         const uint JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4;
 
-        static readonly object LedgerLock = new object();
-
         sealed class TrackedProcess : IDisposable {
             public int Pid;
             public int SessionId;
@@ -145,7 +139,7 @@ namespace MateLite.Core {
             public NativeHandle Handle;
             public bool OriginalCpuSetsKnown;
             public uint[] OriginalCpuSetIds = new uint[0];
-            // 高-02: Separate Dirty (mutation attempted/succeeded -> MUST restore) from Verified
+            public uint[] AppliedCpuSetIds = new uint[0];
             public bool CpuSetDirty;
             public bool CpuSetVerified;
             public bool PriorityDirty;
@@ -168,6 +162,7 @@ namespace MateLite.Core {
                     CpuSetDirty = CpuSetDirty,
                     OriginalCpuSetsKnown = OriginalCpuSetsKnown,
                     OriginalCpuSetIds = OriginalCpuSetIds ?? new uint[0],
+                    AppliedCpuSetIds = AppliedCpuSetIds ?? new uint[0],
                     PriorityDirty = PriorityDirty,
                     OriginalPriorityClass = OriginalPriorityClass,
                     EcoDirty = EcoDirty,
@@ -177,16 +172,37 @@ namespace MateLite.Core {
             }
 
             public void Dispose() {
-                if (Handle != null) {
-                    Handle.Dispose();
-                    Handle = null;
-                }
+                if (Handle != null) { Handle.Dispose(); Handle = null; }
             }
         }
 
+        static string ScopeHash() {
+            return BackupStore.Sha256Hex(Encoding.UTF8.GetBytes(AppPaths.LocalRoot.ToLowerInvariant())).Substring(0, 12);
+        }
+
         public static string SessionJobName(int sessionId) {
-            string scopeHash = BackupStore.Sha256Hex(Encoding.UTF8.GetBytes(AppPaths.LocalRoot.ToLowerInvariant())).Substring(0, 10);
-            return string.Format(@"Local\MateLiteRendererJob_{0}_{1}", sessionId, scopeHash);
+            return string.Format(@"Local\MateLiteRendererJob_{0}_{1}", sessionId, ScopeHash());
+        }
+
+        static string LedgerMutexName() {
+            return @"Local\MateLiteLedgerMutex_" + ScopeHash();
+        }
+
+        /// <summary>
+        /// Cross-process named Mutex protecting all WAL ledger operations (fixes H-R03).
+        /// </summary>
+        static T WithLedgerMutex<T>(Func<T> action) {
+            using (var mutex = new Mutex(false, LedgerMutexName())) {
+                bool acquired = false;
+                try {
+                    try { acquired = mutex.WaitOne(5000); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired) throw new TimeoutException("获取恢复账本跨进程锁超时。");
+                    return action();
+                } finally {
+                    if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
+                }
+            }
         }
 
         public static long GetCurrentProcessBirthTicks() {
@@ -222,16 +238,13 @@ namespace MateLite.Core {
             return GetProcessTimes(h, out birthTicks, out exit, out k, out u);
         }
 
-        static bool HasProcessExited(SafeHandle h) {
-            return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-        }
+        static bool HasProcessExited(SafeHandle h) { return WaitForSingleObject(h, 0) == WAIT_OBJECT_0; }
 
         public static bool TryGetProcessCpuSets(SafeHandle h, out uint[] ids) {
             ids = new uint[0];
             uint req;
             if (!GetProcessDefaultCpuSets(h, null, 0, out req)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err != 122) return false;
+                if (Marshal.GetLastWin32Error() != 122) return false;
             }
             if (req == 0) return true;
             var buf = new uint[req];
@@ -247,9 +260,15 @@ namespace MateLite.Core {
             return sa.SequenceEqual(sb);
         }
 
-        /// <summary>
-        /// Updates Job Object CPU rate control with tri-state result distinguishing write failure vs query failure (fixes 高-06).
-        /// </summary>
+        static JobRateState QueryJobRateState(SafeHandle job) {
+            if (job == null || job.IsInvalid) return JobRateState.Unknown;
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION verify;
+            uint retLen;
+            if (!QueryInformationJobObject(job, JobObjectCpuRateControlInformation, out verify, Marshal.SizeOf(typeof(JOBOBJECT_CPU_RATE_CONTROL_INFORMATION)), out retLen))
+                return JobRateState.Unknown;
+            return (verify.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0 ? JobRateState.Enabled : JobRateState.Disabled;
+        }
+
         static bool ConfigureJobRate(SafeHandle job, bool enable, int capPercent, out bool writeSucceeded, out int winErr) {
             writeSucceeded = false;
             winErr = 0;
@@ -274,16 +293,13 @@ namespace MateLite.Core {
             return (verify.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) == 0;
         }
 
-        /// <summary>
-        /// Architecture-safe UNICODE_STRING extraction using IntPtr.Size + buffer bounds checks (fixes 中-05).
-        /// </summary>
         static string ClassifyMateSubprocess(SafeHandle h) {
             const int BufSize = 32768;
             IntPtr buf = Marshal.AllocHGlobal(BufSize);
             try {
                 int retLen;
                 if (NtQueryInformationProcess(h, 60, buf, BufSize, out retLen) != 0) return "unknown";
-                int ptrOffset = IntPtr.Size; // 4 on x86, 8 on x64
+                int ptrOffset = IntPtr.Size;
                 if (retLen < ptrOffset + IntPtr.Size) return "main";
                 ushort byteLen = (ushort)Marshal.ReadInt16(buf, 0);
                 IntPtr strPtr = Marshal.ReadIntPtr(buf, ptrOffset);
@@ -295,87 +311,126 @@ namespace MateLite.Core {
                 if (cmd.IndexOf("--type=gpu-process", StringComparison.OrdinalIgnoreCase) >= 0) return "gpu";
                 if (cmd.IndexOf("--type=utility", StringComparison.OrdinalIgnoreCase) >= 0) return "utility";
                 return cmd.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) >= 0 ? "other" : "main";
-            } catch {
-                return "unknown";
-            } finally {
-                Marshal.FreeHGlobal(buf);
-            }
+            } catch { return "unknown"; }
+            finally { Marshal.FreeHGlobal(buf); }
         }
 
         static bool IsForegroundProcess(string procName, int sessionId) {
             if (string.IsNullOrWhiteSpace(procName)) return false;
-            int fgPid;
-            GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
+            int fgPid; GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
             if (fgPid <= 0) return false;
-            try {
-                using (var p = Process.GetProcessById(fgPid)) {
-                    return p.SessionId == sessionId && string.Equals(p.ProcessName, procName, StringComparison.OrdinalIgnoreCase);
-                }
-            } catch { return false; }
+            try { using (var p = Process.GetProcessById(fgPid)) return p.SessionId == sessionId && string.Equals(p.ProcessName, procName, StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         static bool IsMateForeground(int sessionId) {
-            int fgPid;
-            GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
+            int fgPid; GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
             if (fgPid <= 0) return true;
-            try {
-                using (var p = Process.GetProcessById(fgPid)) {
-                    return p.SessionId == sessionId && string.Equals(p.ProcessName, "直播伴侣", StringComparison.OrdinalIgnoreCase);
-                }
-            } catch { return false; }
+            try { using (var p = Process.GetProcessById(fgPid)) return p.SessionId == sessionId && string.Equals(p.ProcessName, "直播伴侣", StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         /// <summary>
-        /// Write-Ahead Recovery Ledger: merges records by (Pid, CreationTicks) without clobbering unresolved entries,
-        /// and throws if persistence fails so caller can abort mutation (fixes 高-03).
+        /// Looks up an existing unresolved WAL record so re-isolation NEVER overwrites first-seen original values (fixes H-R02).
+        /// </summary>
+        static RecoveryRecord TryFindExistingLedgerRecord(int pid, long birthTicks) {
+            return WithLedgerMutex(() => {
+                string file = AppPaths.RecoveryLedgerFile;
+                if (!File.Exists(file)) return null;
+                try {
+                    var list = new JavaScriptSerializer().Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
+                    return list == null ? null : list.FirstOrDefault(r => r.Pid == pid && r.CreationTimeTicks == birthTicks);
+                } catch { return null; }
+            });
+        }
+
+        static int CountUnresolvedInLedger(int sessionId, out bool corrupted) {
+            bool isCorrupt = false;
+            int count = WithLedgerMutex(() => {
+                string file = AppPaths.RecoveryLedgerFile;
+                if (!File.Exists(file)) return 0;
+                try {
+                    var list = new JavaScriptSerializer().Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
+                    if (list == null) { isCorrupt = true; return 1; }
+                    return list.Count(r => r.SessionId == sessionId && (r.CpuSetDirty || r.PriorityDirty || r.EcoDirty));
+                } catch { isCorrupt = true; return 1; }
+            });
+            corrupted = isCorrupt;
+            return count;
+        }
+
+        /// <summary>
+        /// Cross-process mutex-protected WAL upsert; preserves existing original baselines (fixes H-R02 & H-R03).
         /// </summary>
         static void UpsertLedgerStrict(RecoveryRecord rec) {
-            lock (LedgerLock) {
+            WithLedgerMutex(() => {
                 AppPaths.EnsureDirs();
                 string file = AppPaths.RecoveryLedgerFile;
                 var js = new JavaScriptSerializer();
                 var list = new List<RecoveryRecord>();
                 if (File.Exists(file)) {
                     var existing = js.Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
-                    if (existing != null) list = existing;
+                    if (existing == null) throw new InvalidDataException("恢复账本已损坏");
+                    list = existing;
                 }
-                list.RemoveAll(r => r.Pid == rec.Pid && r.CreationTimeTicks == rec.CreationTimeTicks);
+                var prev = list.FirstOrDefault(r => r.Pid == rec.Pid && r.CreationTimeTicks == rec.CreationTimeTicks);
+                if (prev != null) {
+                    // H-R02: Never overwrite already-preserved original baselines!
+                    if (prev.OriginalCpuSetsKnown) {
+                        rec.OriginalCpuSetsKnown = true;
+                        rec.OriginalCpuSetIds = prev.OriginalCpuSetIds;
+                    }
+                    if (prev.PriorityDirty) {
+                        rec.PriorityDirty = true;
+                        rec.OriginalPriorityClass = prev.OriginalPriorityClass;
+                    }
+                    if (prev.EcoDirty) {
+                        rec.EcoDirty = true;
+                        rec.OriginalPowerMask = prev.OriginalPowerMask;
+                        rec.OriginalPowerState = prev.OriginalPowerState;
+                    }
+                    list.Remove(prev);
+                }
                 if (rec.CpuSetDirty || rec.PriorityDirty || rec.EcoDirty) list.Add(rec);
                 if (list.Count == 0) {
                     if (File.Exists(file)) File.Delete(file);
                 } else {
                     BackupStore.SameVolumeAtomicReplace(file, new UTF8Encoding(false).GetBytes(js.Serialize(list)));
                 }
-            }
+                return true;
+            });
         }
 
-        static void RemoveFromLedger(int pid, long creationTicks) {
-            lock (LedgerLock) {
-                string file = AppPaths.RecoveryLedgerFile;
-                if (!File.Exists(file)) return;
-                try {
+        static bool TryRemoveFromLedger(int pid, long creationTicks) {
+            try {
+                return WithLedgerMutex(() => {
+                    string file = AppPaths.RecoveryLedgerFile;
+                    if (!File.Exists(file)) return true;
                     var js = new JavaScriptSerializer();
                     var list = js.Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
-                    if (list == null) return;
+                    if (list == null) return false;
                     list.RemoveAll(r => r.Pid == pid && r.CreationTimeTicks == creationTicks);
                     if (list.Count == 0) File.Delete(file);
                     else BackupStore.SameVolumeAtomicReplace(file, new UTF8Encoding(false).GetBytes(js.Serialize(list)));
-                } catch { }
-            }
+                    return true;
+                });
+            } catch { return false; }
         }
 
         /// <summary>
-        /// Recovers orphaned isolation records AND disables any lingering named session Job rate cap (fixes 高-03, 高-04, 高-06, 中-01).
-        /// Never treats corrupted ledger or query failure as clean restore.
+        /// Mutex-protected orphan recovery + Win32 error-discriminated named Job recovery (fixes H-R03, H-R04, M-R01, M-R02).
         /// </summary>
         public static RecoveryReport RecoverOrphanedEntries() {
             var report = new RecoveryReport();
             int mySession = Process.GetCurrentProcess().SessionId;
 
-            // 高-06: Attempt to open any lingering named session Job Object and disable its CPU rate cap
+            // H-R04: Distinguish ERROR_FILE_NOT_FOUND(2) vs ERROR_ACCESS_DENIED(5)/other errors!
             try {
                 using (var existingJob = new NativeHandle(OpenJobObject(JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY, false, SessionJobName(mySession)))) {
-                    if (!existingJob.IsInvalid) {
+                    if (existingJob.IsInvalid) {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 2) report.JobDisableFailed = true; // Only ERROR_FILE_NOT_FOUND(2) proves no lingering Job exists!
+                    } else {
                         bool wrote; int je;
                         if (!ConfigureJobRate(existingJob, false, 0, out wrote, out je)) {
                             report.JobDisableFailed = true;
@@ -384,108 +439,97 @@ namespace MateLite.Core {
                 }
             } catch { report.JobDisableFailed = true; }
 
-            lock (LedgerLock) {
-                string file = AppPaths.RecoveryLedgerFile;
-                if (!File.Exists(file)) return report;
+            try {
+                WithLedgerMutex(() => {
+                    string file = AppPaths.RecoveryLedgerFile;
+                    if (!File.Exists(file)) return true;
 
-                List<RecoveryRecord> records;
-                try {
-                    records = new JavaScriptSerializer().Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
-                    if (records == null) throw new InvalidDataException("null ledger");
-                } catch {
-                    // 高-04: Never return 0 for corrupted ledger; preserve file and mark corrupted!
-                    report.LedgerCorrupted = true;
-                    report.UnresolvedProcesses = 1;
-                    return report;
-                }
-
-                var remaining = new List<RecoveryRecord>();
-                foreach (var rec in records) {
-                    if (rec.SessionId != mySession) {
-                        remaining.Add(rec); // preserve other session's records (高-03)
-                        continue;
-                    }
-                    using (var h = new NativeHandle(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, rec.Pid))) {
-                        if (h.IsInvalid) {
-                            int err = Marshal.GetLastWin32Error();
-                            if (err == 87) continue; // confirmed PID does not exist
-                            remaining.Add(rec);      // access denied or transient -> preserve! (高-04)
-                            continue;
-                        }
-                        if (HasProcessExited(h)) continue;
-
-                        // 高-04: Distinguish TryReadCreationTime failure (preserve!) vs confirmed PID reuse (safe drop)
-                        long birth;
-                        if (!TryReadCreationTime(h, out birth)) {
-                            remaining.Add(rec);
-                            continue;
-                        }
-                        if (birth != rec.CreationTimeTicks) continue; // confirmed PID reused
-
-                        // 中-01: Verify image path matches original record if recorded
-                        if (!string.IsNullOrEmpty(rec.ImagePath)) {
-                            string curImg = QueryImagePath(h);
-                            if (string.IsNullOrEmpty(curImg)) { remaining.Add(rec); continue; }
-                            if (!string.Equals(Path.GetFullPath(curImg), Path.GetFullPath(rec.ImagePath), StringComparison.OrdinalIgnoreCase)) continue;
-                        }
-
-                        bool ok = true;
-                        if (rec.CpuSetDirty) {
-                            if (!rec.OriginalCpuSetsKnown) {
-                                ok = false;
-                            } else {
-                                uint[] orig = rec.OriginalCpuSetIds ?? new uint[0];
-                                bool setOk = orig.Length == 0
-                                    ? SetProcessDefaultCpuSets(h, null, 0)
-                                    : SetProcessDefaultCpuSets(h, orig, (uint)orig.Length);
-                                uint[] after;
-                                if (setOk && TryGetProcessCpuSets(h, out after) && CpuSetsEqual(orig, after)) rec.CpuSetDirty = false;
-                                else ok = false;
-                            }
-                        }
-                        if (rec.PriorityDirty) {
-                            uint cur = GetPriorityClass(h);
-                            if (cur == 0) {
-                                ok = false; // 高-04: GetPriorityClass returned failure 0 -> DO NOT clear!
-                            } else if (cur == BELOW_NORMAL_PRIORITY_CLASS) {
-                                if (SetPriorityClass(h, rec.OriginalPriorityClass) && GetPriorityClass(h) == rec.OriginalPriorityClass)
-                                    rec.PriorityDirty = false;
-                                else ok = false;
-                            } else {
-                                rec.PriorityDirty = false; // externally changed away from BelowNormal
-                            }
-                        }
-                        if (rec.EcoDirty) {
-                            var cur = new PowerThrottling { Version = 1 };
-                            if (!GetProcessInformation(h, 4, ref cur, 12)) {
-                                ok = false;
-                            } else if (cur.ControlMask == 1 && cur.StateMask == 1) {
-                                // 中-03: Only overwrite if still holding our EcoQoS mask
-                                var saved = new PowerThrottling { Version = 1, ControlMask = rec.OriginalPowerMask, StateMask = rec.OriginalPowerState };
-                                var after = new PowerThrottling { Version = 1 };
-                                if (SetProcessInformation(h, 4, ref saved, 12) &&
-                                    GetProcessInformation(h, 4, ref after, 12) &&
-                                    after.ControlMask == saved.ControlMask && after.StateMask == saved.StateMask)
-                                    rec.EcoDirty = false;
-                                else ok = false;
-                            } else {
-                                rec.EcoDirty = false; // externally modified
-                            }
-                        }
-                        if (!ok || rec.CpuSetDirty || rec.PriorityDirty || rec.EcoDirty) remaining.Add(rec);
-                    }
-                }
-
-                report.UnresolvedProcesses = remaining.Count(r => r.SessionId == mySession);
-                if (remaining.Count == 0) {
-                    try { File.Delete(file); } catch { }
-                } else {
+                    List<RecoveryRecord> records;
                     try {
-                        BackupStore.SameVolumeAtomicReplace(file, new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(remaining)));
-                    } catch { }
-                }
-                return report;
-            }
+                        records = new JavaScriptSerializer().Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
+                        if (records == null) throw new InvalidDataException("null ledger");
+                    } catch {
+                        report.LedgerCorrupted = true;
+                        report.UnresolvedProcesses = 1;
+                        return false;
+                    }
+
+                    var remaining = new List<RecoveryRecord>();
+                    foreach (var rec in records) {
+                        if (rec.SessionId != mySession) { remaining.Add(rec); continue; }
+                        using (var h = new NativeHandle(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, rec.Pid))) {
+                            if (h.IsInvalid) {
+                                if (Marshal.GetLastWin32Error() == 87) continue;
+                                remaining.Add(rec);
+                                continue;
+                            }
+                            if (HasProcessExited(h)) continue;
+                            long birth;
+                            if (!TryReadCreationTime(h, out birth)) { remaining.Add(rec); continue; }
+                            if (birth != rec.CreationTimeTicks) continue;
+
+                            if (!string.IsNullOrEmpty(rec.ImagePath)) {
+                                string curImg = QueryImagePath(h);
+                                if (string.IsNullOrEmpty(curImg)) { remaining.Add(rec); continue; }
+                                if (!string.Equals(Path.GetFullPath(curImg), Path.GetFullPath(rec.ImagePath), StringComparison.OrdinalIgnoreCase)) continue;
+                            }
+
+                            bool ok = true;
+                            if (rec.CpuSetDirty) {
+                                if (!rec.OriginalCpuSetsKnown) {
+                                    ok = false;
+                                } else {
+                                    uint[] curSets;
+                                    if (!TryGetProcessCpuSets(h, out curSets)) {
+                                        ok = false;
+                                    } else if (rec.AppliedCpuSetIds != null && rec.AppliedCpuSetIds.Length > 0 && !CpuSetsEqual(curSets, rec.AppliedCpuSetIds)) {
+                                        // M-R01: Externally modified away from our applied sets -> preserve external user choice
+                                        rec.CpuSetDirty = false;
+                                    } else {
+                                        uint[] orig = rec.OriginalCpuSetIds ?? new uint[0];
+                                        bool setOk = orig.Length == 0
+                                            ? SetProcessDefaultCpuSets(h, null, 0)
+                                            : SetProcessDefaultCpuSets(h, orig, (uint)orig.Length);
+                                        uint[] after;
+                                        if (setOk && TryGetProcessCpuSets(h, out after) && CpuSetsEqual(orig, after)) rec.CpuSetDirty = false;
+                                        else ok = false;
+                                    }
+                                }
+                            }
+                            if (rec.PriorityDirty) {
+                                uint cur = GetPriorityClass(h);
+                                if (cur == 0) ok = false;
+                                else if (cur == BELOW_NORMAL_PRIORITY_CLASS) {
+                                    if (SetPriorityClass(h, rec.OriginalPriorityClass) && GetPriorityClass(h) == rec.OriginalPriorityClass) rec.PriorityDirty = false;
+                                    else ok = false;
+                                } else { rec.PriorityDirty = false; }
+                            }
+                            if (rec.EcoDirty) {
+                                var cur = new PowerThrottling { Version = 1 };
+                                if (!GetProcessInformation(h, 4, ref cur, 12)) ok = false;
+                                else if (cur.ControlMask == 1 && cur.StateMask == 1) {
+                                    var saved = new PowerThrottling { Version = 1, ControlMask = rec.OriginalPowerMask, StateMask = rec.OriginalPowerState };
+                                    var after = new PowerThrottling { Version = 1 };
+                                    if (SetProcessInformation(h, 4, ref saved, 12) && GetProcessInformation(h, 4, ref after, 12) &&
+                                        after.ControlMask == saved.ControlMask && after.StateMask == saved.StateMask) rec.EcoDirty = false;
+                                    else ok = false;
+                                } else { rec.EcoDirty = false; }
+                            }
+                            if (!ok || rec.CpuSetDirty || rec.PriorityDirty || rec.EcoDirty) remaining.Add(rec);
+                        }
+                    }
+
+                    report.UnresolvedProcesses = remaining.Count(r => r.SessionId == mySession);
+                    // M-R02: Never swallow ledger delete/update failures!
+                    try {
+                        if (remaining.Count == 0) File.Delete(file);
+                        else BackupStore.SameVolumeAtomicReplace(file, new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(remaining)));
+                    } catch { report.LedgerWriteFailed = true; }
+                    return true;
+                });
+            } catch { report.LedgerWriteFailed = true; }
+
+            return report;
         }
 
         static bool RestoreTrackedVerified(TrackedProcess tp, bool restoreCpuSets, bool restorePriority, bool restoreEco) {
@@ -494,8 +538,7 @@ namespace MateLite.Core {
                 tp.CpuSetDirty = tp.CpuSetVerified = false;
                 tp.PriorityDirty = tp.PriorityVerified = false;
                 tp.EcoDirty = tp.EcoVerified = false;
-                RemoveFromLedger(tp.Pid, tp.CreationTicks);
-                return true;
+                return TryRemoveFromLedger(tp.Pid, tp.CreationTicks);
             }
 
             bool allOk = true;
@@ -503,74 +546,66 @@ namespace MateLite.Core {
                 if (!tp.OriginalCpuSetsKnown) {
                     allOk = false;
                 } else {
-                    uint[] orig = tp.OriginalCpuSetIds ?? new uint[0];
-                    bool setOk = orig.Length == 0
-                        ? SetProcessDefaultCpuSets(tp.Handle, null, 0)
-                        : SetProcessDefaultCpuSets(tp.Handle, orig, (uint)orig.Length);
-                    uint[] verify;
-                    if (setOk && TryGetProcessCpuSets(tp.Handle, out verify) && CpuSetsEqual(orig, verify)) {
-                        tp.CpuSetDirty = false;
-                        tp.CpuSetVerified = false;
-                    } else {
+                    uint[] curSets;
+                    if (!TryGetProcessCpuSets(tp.Handle, out curSets)) {
                         allOk = false;
+                    } else if (tp.AppliedCpuSetIds != null && tp.AppliedCpuSetIds.Length > 0 && !CpuSetsEqual(curSets, tp.AppliedCpuSetIds)) {
+                        // M-R01: External tool changed CPU Sets -> preserve external setting
+                        tp.CpuSetDirty = tp.CpuSetVerified = false;
+                    } else {
+                        uint[] orig = tp.OriginalCpuSetIds ?? new uint[0];
+                        bool setOk = orig.Length == 0
+                            ? SetProcessDefaultCpuSets(tp.Handle, null, 0)
+                            : SetProcessDefaultCpuSets(tp.Handle, orig, (uint)orig.Length);
+                        uint[] verify;
+                        if (setOk && TryGetProcessCpuSets(tp.Handle, out verify) && CpuSetsEqual(orig, verify)) {
+                            tp.CpuSetDirty = tp.CpuSetVerified = false;
+                        } else { allOk = false; }
                     }
                 }
             }
             if (restorePriority && tp.PriorityDirty) {
                 uint cur = GetPriorityClass(tp.Handle);
-                if (cur == 0) {
-                    allOk = false; // 高-04: query failed -> keep dirty!
-                } else if (cur == BELOW_NORMAL_PRIORITY_CLASS) {
+                if (cur == 0) allOk = false;
+                else if (cur == BELOW_NORMAL_PRIORITY_CLASS) {
                     if (SetPriorityClass(tp.Handle, tp.OriginalPriorityClass) && GetPriorityClass(tp.Handle) == tp.OriginalPriorityClass) {
-                        tp.PriorityDirty = false;
-                        tp.PriorityVerified = false;
-                    } else {
-                        allOk = false;
-                    }
-                } else {
-                    tp.PriorityDirty = false;
-                    tp.PriorityVerified = false;
-                }
+                        tp.PriorityDirty = tp.PriorityVerified = false;
+                    } else { allOk = false; }
+                } else { tp.PriorityDirty = tp.PriorityVerified = false; }
             }
             if (restoreEco && tp.EcoDirty) {
                 var cur = new PowerThrottling { Version = 1 };
-                if (!GetProcessInformation(tp.Handle, 4, ref cur, 12)) {
-                    allOk = false;
-                } else if (cur.ControlMask == 1 && cur.StateMask == 1) {
+                if (!GetProcessInformation(tp.Handle, 4, ref cur, 12)) allOk = false;
+                else if (cur.ControlMask == 1 && cur.StateMask == 1) {
                     var restore = tp.SavedPower;
                     var verify = new PowerThrottling { Version = 1 };
                     if (SetProcessInformation(tp.Handle, 4, ref restore, 12) &&
                         GetProcessInformation(tp.Handle, 4, ref verify, 12) &&
                         verify.ControlMask == restore.ControlMask && verify.StateMask == restore.StateMask) {
-                        tp.EcoDirty = false;
-                        tp.EcoVerified = false;
-                    } else {
-                        allOk = false;
-                    }
-                } else {
-                    tp.EcoDirty = false;
-                    tp.EcoVerified = false;
-                }
+                        tp.EcoDirty = tp.EcoVerified = false;
+                    } else { allOk = false; }
+                } else { tp.EcoDirty = tp.EcoVerified = false; }
             }
 
             try {
                 if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger());
-                else RemoveFromLedger(tp.Pid, tp.CreationTicks);
+                else if (!TryRemoveFromLedger(tp.Pid, tp.CreationTicks)) allOk = false;
             } catch { allOk = false; }
             return allOk;
         }
 
         static bool IsParentStillAlive(int parentPid, long expectedParentBirth) {
+            if (expectedParentBirth == 0) return false; // M-R05: require verified parent identity
             using (var h = new NativeHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, parentPid))) {
                 if (h.IsInvalid || HasProcessExited(h)) return false;
-                if (expectedParentBirth != 0) {
-                    long b;
-                    if (!TryReadCreationTime(h, out b) || b != expectedParentBirth) return false;
-                }
-                return true;
+                long b;
+                return TryReadCreationTime(h, out b) && b == expectedParentBirth;
             }
         }
 
+        /// <summary>
+        /// Worker connects as CLIENT to UI-hosted NamedPipeServerStream (eliminates High->Medium UAC Access Denied!).
+        /// </summary>
         public static int RunWorker(int parentPid, long parentBirth, string pipeName) {
             var startupRecovery = RecoverOrphanedEntries();
             var topo = CpuTopology.Detect();
@@ -581,7 +616,7 @@ namespace MateLite.Core {
 
             var policy = new IsolationPolicy();
             var status = new IsolationStatus {
-                State = startupRecovery.IsClean ? "等待配置" : "检测到上次未还原残留",
+                State = startupRecovery.IsClean ? "等待配置" : "存在上次未还原残留",
                 IsolatedCoresLabel = topo.IsolatedRangeLabel,
                 FullyRestored = startupRecovery.IsClean,
                 UnrestoredProcesses = startupRecovery.UnresolvedProcesses
@@ -590,21 +625,21 @@ namespace MateLite.Core {
             bool running = true;
             var js = new JavaScriptSerializer();
 
+            // Inverted Pipe: Worker connects to UI-hosted server pipe cleanly even when Admin!
             var pipeThread = new Thread(delegate() {
-                while (running) {
-                    try {
-                        using (var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Message, PipeOptions.None)) {
-                            server.WaitForConnection();
-                            using (var reader = new StreamReader(server, Encoding.UTF8, false, 4096, true))
-                            using (var writer = new StreamWriter(server, Encoding.UTF8, 4096, true)) {
+                try {
+                    using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut)) {
+                        client.Connect(8000);
+                        using (var reader = new StreamReader(client, Encoding.UTF8, false, 4096, true))
+                        using (var writer = new StreamWriter(client, Encoding.UTF8, 4096, true)) {
+                            while (running && client.IsConnected) {
                                 string line = reader.ReadLine();
-                                if (!string.IsNullOrEmpty(line)) {
-                                    var incoming = js.Deserialize<IsolationPolicy>(line);
-                                    if (incoming != null) {
-                                        lock (sync) {
-                                            policy = incoming;
-                                            if (policy.StopRequested) running = false;
-                                        }
+                                if (line == null) { running = false; break; }
+                                var incoming = js.Deserialize<IsolationPolicy>(line);
+                                if (incoming != null) {
+                                    lock (sync) {
+                                        policy = incoming;
+                                        if (policy.StopRequested) running = false;
                                     }
                                 }
                                 string reply;
@@ -613,44 +648,38 @@ namespace MateLite.Core {
                                 writer.Flush();
                             }
                         }
-                    } catch { Thread.Sleep(120); }
-                }
+                    }
+                } catch { running = false; }
             });
             pipeThread.IsBackground = true;
             pipeThread.Start();
 
-            // Named reusable Job Object so crashes can be recovered by next worker/client (fixes 高-06)
+            // Named Job Object: query ACTUAL initial state instead of assuming Disabled (fixes H-R04)
             var rendererJob = new NativeHandle(CreateJobObject(IntPtr.Zero, SessionJobName(mySession)));
-            JobRateState jobState = JobRateState.Disabled;
+            JobRateState jobState = rendererJob.IsInvalid ? JobRateState.Unknown : QueryJobRateState(rendererJob);
             int activeJobCap = 0;
             var jobAssignedKeys = new HashSet<string>();
             var tracked = new Dictionary<int, TrackedProcess>();
             var fgWatch = new Stopwatch();
             long nextScanMs = 0;
-            int finalUnrestored = startupRecovery.UnresolvedProcesses;
 
             Action deactivateAll = delegate() {
-                bool jobOffOk = true;
                 if (jobState != JobRateState.Disabled && !rendererJob.IsInvalid) {
                     bool wrote; int je;
-                    jobOffOk = ConfigureJobRate(rendererJob, false, 0, out wrote, out je);
+                    bool jobOffOk = ConfigureJobRate(rendererJob, false, 0, out wrote, out je);
                     jobState = jobOffOk ? JobRateState.Disabled : JobRateState.Unknown;
                     if (jobOffOk) activeJobCap = 0;
                 }
-
-                int unrestored = 0;
                 foreach (var kv in tracked.ToArray()) {
                     var tp = kv.Value;
-                    bool ok = RestoreTrackedVerified(tp, true, true, true);
+                    bool ok = false;
+                    try { ok = RestoreTrackedVerified(tp, true, true, true); } catch { ok = false; }
                     if (ok && !tp.HasAnyDirty) {
-                        tp.Dispose();
+                        try { tp.Dispose(); } catch { }
                         tracked.Remove(kv.Key);
-                    } else {
-                        unrestored++;
+                        jobAssignedKeys.Remove(tp.Pid + "-" + tp.CreationTicks);
                     }
                 }
-                if (!jobOffOk) unrestored++;
-                finalUnrestored = unrestored;
             };
 
             try {
@@ -665,16 +694,14 @@ namespace MateLite.Core {
                         ? !IsMateForeground(mySession)
                         : IsForegroundProcess(pol.GameProcess, mySession);
 
-                    if (shouldActivate) {
-                        if (!fgWatch.IsRunning) fgWatch.Restart();
-                    } else {
-                        fgWatch.Reset();
-                        nextScanMs = 0;
-                    }
+                    if (shouldActivate) { if (!fgWatch.IsRunning) fgWatch.Restart(); }
+                    else { fgWatch.Reset(); nextScanMs = 0; }
 
                     bool ready = shouldActivate && fgWatch.Elapsed.TotalSeconds >= Math.Max(0, pol.DelaySeconds);
                     if (!ready) {
                         if (tracked.Count > 0 || jobState != JobRateState.Disabled) deactivateAll();
+                        bool ledgerCorrupt;
+                        int realUnresolved = CountUnresolvedInLedger(mySession, out ledgerCorrupt);
                         lock (sync) {
                             status.Active = false;
                             status.WaitingGame = !shouldActivate;
@@ -682,11 +709,11 @@ namespace MateLite.Core {
                             status.CappedRenderers = jobState == JobRateState.Enabled ? jobAssignedKeys.Count : 0;
                             status.EcoProcesses = tracked.Values.Count(x => x.EcoVerified || x.PriorityVerified);
                             status.JobRateCapActive = jobState == JobRateState.Enabled;
-                            status.FullyRestored = finalUnrestored == 0 && jobState == JobRateState.Disabled;
-                            status.UnrestoredProcesses = finalUnrestored;
-                            status.Errors = finalUnrestored;
-                            status.State = finalUnrestored > 0
-                                ? "还原未完全确认（" + finalUnrestored + " 项）"
+                            status.FullyRestored = realUnresolved == 0 && !ledgerCorrupt && jobState == JobRateState.Disabled;
+                            status.UnrestoredProcesses = realUnresolved;
+                            status.Errors = realUnresolved + (jobState != JobRateState.Disabled ? 1 : 0);
+                            status.State = !status.FullyRestored
+                                ? "还原未完全确认（" + status.UnrestoredProcesses + " 项）"
                                 : (shouldActivate ? "延迟缓冲中…" : (pol.AlwaysActive ? "伴侣在前台 · 已暂停" : "等待游戏进入前台"));
                             status.Detail = topo.StrategySummary;
                         }
@@ -696,40 +723,35 @@ namespace MateLite.Core {
 
                     int errors = 0;
                     int lastErr = 0;
-
-                    // 高-05: Electron Job cap is strictly coupled with IsolateMateUi so old & new renderers stay consistent
                     bool wantJobCap = pol.IsolateMateUi && pol.CapElectronCpu;
                     int wantedCap = Math.Max(5, Math.Min(50, pol.ElectronCpuCapPercent));
+
                     if (wantJobCap && !rendererJob.IsInvalid) {
                         if (jobState != JobRateState.Enabled || activeJobCap != wantedCap) {
                             bool wrote; int je;
                             if (ConfigureJobRate(rendererJob, true, wantedCap, out wrote, out je)) {
-                                jobState = JobRateState.Enabled;
-                                activeJobCap = wantedCap;
+                                jobState = JobRateState.Enabled; activeJobCap = wantedCap;
                             } else {
-                                if (wrote) jobState = JobRateState.Unknown; // 高-06: write succeeded, query failed -> MUST disable later!
-                                errors++;
-                                lastErr = je;
+                                if (wrote) jobState = JobRateState.Unknown;
+                                errors++; lastErr = je;
                             }
                         }
                     } else if (!wantJobCap && jobState != JobRateState.Disabled && !rendererJob.IsInvalid) {
                         bool wrote; int je;
                         if (ConfigureJobRate(rendererJob, false, 0, out wrote, out je)) {
-                            jobState = JobRateState.Disabled;
-                            activeJobCap = 0;
+                            jobState = JobRateState.Disabled; activeJobCap = 0;
                         } else {
                             jobState = JobRateState.Unknown;
-                            errors++;
-                            lastErr = je;
+                            errors++; lastErr = je;
                         }
                     }
 
-                    // Reconcile existing tracked processes dynamically (fixes 中-03 & 高-05)
+                    // Reconcile existing tracked processes + retry unverified CPU Sets (M-R06)
                     foreach (var kv in tracked.ToArray()) {
                         var tp = kv.Value;
                         if (tp.Handle == null || tp.Handle.IsInvalid || HasProcessExited(tp.Handle)) {
                             jobAssignedKeys.Remove(tp.Pid + "-" + tp.CreationTicks);
-                            RemoveFromLedger(tp.Pid, tp.CreationTicks);
+                            TryRemoveFromLedger(tp.Pid, tp.CreationTicks);
                             tp.Dispose();
                             tracked.Remove(kv.Key);
                             continue;
@@ -737,10 +759,14 @@ namespace MateLite.Core {
                         bool roleWanted = tp.Role == "live2d" ? pol.IsolateLive2D : pol.IsolateMateUi;
                         if (!roleWanted) {
                             if (RestoreTrackedVerified(tp, true, true, true) && !tp.HasAnyDirty) {
+                                jobAssignedKeys.Remove(tp.Pid + "-" + tp.CreationTicks);
                                 tp.Dispose();
                                 tracked.Remove(kv.Key);
                             } else { errors++; }
                             continue;
+                        }
+                        if (!tp.CpuSetVerified && tp.OriginalCpuSetsKnown && topo.IsolatedCpuSetIds.Length > 0) {
+                            ApplyCpuSetsVerified(tp, topo.IsolatedCpuSetIds, ref errors, ref lastErr);
                         }
                         if (tp.Role != "live2d") {
                             if (!pol.LowerPriority && (tp.PriorityDirty || tp.EcoDirty)) {
@@ -758,7 +784,6 @@ namespace MateLite.Core {
                         }
                     }
 
-                    // Scan for new targets
                     if (fgWatch.ElapsedMilliseconds >= nextScanMs) {
                         nextScanMs = fgWatch.ElapsedMilliseconds + 3000;
                         var procs = Process.GetProcesses();
@@ -804,12 +829,15 @@ namespace MateLite.Core {
                                         string imgPath = QueryImagePath(h);
                                         if (string.IsNullOrEmpty(imgPath)) continue;
 
-                                        // 中-01: Strict normalized directory boundary check!
+                                        // M-R05: Re-verify image filename directly from the open handle!
+                                        string handleProcName = Path.GetFileNameWithoutExtension(imgPath);
+                                        if (!string.Equals(handleProcName, name, StringComparison.OrdinalIgnoreCase)) continue;
+
                                         string role = null;
                                         bool isRenderer = false;
                                         if (candidateMate) {
                                             if (string.IsNullOrEmpty(mateRoot) || !AppPaths.IsPathInsideDir(imgPath, mateRoot)) continue;
-                                            if (string.Equals(name, "直播伴侣", StringComparison.OrdinalIgnoreCase)) {
+                                            if (string.Equals(handleProcName, "直播伴侣", StringComparison.OrdinalIgnoreCase)) {
                                                 string sub = ClassifyMateSubprocess(h);
                                                 if (sub == "renderer" || sub == "utility" || sub == "gpu" || sub == "other") {
                                                     role = "mate-" + sub;
@@ -817,10 +845,9 @@ namespace MateLite.Core {
                                                 }
                                             } else { role = "mate-helper"; }
                                         } else if (candidateLive2d) {
-                                            // 中-01: Never allow unknown vtsDir to match arbitrary same-name executable!
-                                            bool validVts = string.Equals(name, "VTube Studio", StringComparison.OrdinalIgnoreCase) &&
+                                            bool validVts = string.Equals(handleProcName, "VTube Studio", StringComparison.OrdinalIgnoreCase) &&
                                                 !string.IsNullOrEmpty(vtsDir) && AppPaths.IsPathInsideDir(imgPath, vtsDir);
-                                            bool validFace = string.Equals(name, "ExpressionApp", StringComparison.OrdinalIgnoreCase) &&
+                                            bool validFace = string.Equals(handleProcName, "ExpressionApp", StringComparison.OrdinalIgnoreCase) &&
                                                 ((!string.IsNullOrEmpty(vtsDir) && AppPaths.IsPathInsideDir(imgPath, vtsDir)) ||
                                                  AppPaths.IsPathInsideDir(imgPath, @"C:\Program Files\NVIDIA Corporation"));
                                             if (validVts || validFace) role = "live2d";
@@ -828,49 +855,37 @@ namespace MateLite.Core {
                                         if (role == null) continue;
 
                                         tp = new TrackedProcess {
-                                            Pid = p.Id,
-                                            SessionId = mySession,
-                                            CreationTicks = birth,
-                                            ProcessName = name,
-                                            ImagePath = Path.GetFullPath(imgPath),
-                                            Role = role,
-                                            IsElectronRenderer = isRenderer,
-                                            Handle = h
+                                            Pid = p.Id, SessionId = mySession, CreationTicks = birth,
+                                            ProcessName = handleProcName, ImagePath = Path.GetFullPath(imgPath),
+                                            Role = role, IsElectronRenderer = isRenderer, Handle = h
                                         };
                                         ownershipTaken = true;
 
-                                        // Capture original states BEFORE mutating anything
-                                        uint[] origSets;
-                                        tp.OriginalCpuSetsKnown = TryGetProcessCpuSets(tp.Handle, out origSets);
-                                        tp.OriginalCpuSetIds = origSets;
-                                        uint origPrio = GetPriorityClass(tp.Handle);
-                                        tp.OriginalPriorityClass = origPrio != 0 ? origPrio : NORMAL_PRIORITY_CLASS;
-                                        var origPower = new PowerThrottling { Version = 1 };
-                                        bool origPowerKnown = GetProcessInformation(tp.Handle, 4, ref origPower, 12);
-                                        if (origPowerKnown) tp.SavedPower = origPower;
+                                        // H-R02: Inherit existing unresolved WAL baseline if this PID wasn't restored yet!
+                                        var existingRec = TryFindExistingLedgerRecord(p.Id, birth);
+                                        if (existingRec != null) {
+                                            tp.OriginalCpuSetsKnown = existingRec.OriginalCpuSetsKnown;
+                                            tp.OriginalCpuSetIds = existingRec.OriginalCpuSetIds ?? new uint[0];
+                                            tp.AppliedCpuSetIds = existingRec.AppliedCpuSetIds ?? new uint[0];
+                                            tp.CpuSetDirty = existingRec.CpuSetDirty;
+                                            tp.PriorityDirty = existingRec.PriorityDirty;
+                                            tp.OriginalPriorityClass = existingRec.OriginalPriorityClass;
+                                            tp.EcoDirty = existingRec.EcoDirty;
+                                            tp.SavedPower = new PowerThrottling { Version = 1, ControlMask = existingRec.OriginalPowerMask, StateMask = existingRec.OriginalPowerState };
+                                        } else {
+                                            uint[] origSets;
+                                            tp.OriginalCpuSetsKnown = TryGetProcessCpuSets(tp.Handle, out origSets);
+                                            tp.OriginalCpuSetIds = origSets;
+                                            uint origPrio = GetPriorityClass(tp.Handle);
+                                            tp.OriginalPriorityClass = origPrio != 0 ? origPrio : NORMAL_PRIORITY_CLASS;
+                                            var origPower = new PowerThrottling { Version = 1 };
+                                            if (GetProcessInformation(tp.Handle, 4, ref origPower, 12)) tp.SavedPower = origPower;
+                                        }
 
-                                        // 高-02 & 高-03: Write-Ahead Ledger BEFORE mutating CPU Sets
                                         if (tp.OriginalCpuSetsKnown && topo.IsolatedCpuSetIds.Length > 0) {
-                                            tp.CpuSetDirty = true;
-                                            UpsertLedgerStrict(tp.ToLedger()); // WAL before OS call!
-                                            if (SetProcessDefaultCpuSets(tp.Handle, topo.IsolatedCpuSetIds, (uint)topo.IsolatedCpuSetIds.Length)) {
-                                                uint[] verify;
-                                                if (TryGetProcessCpuSets(tp.Handle, out verify) && CpuSetsEqual(topo.IsolatedCpuSetIds, verify)) {
-                                                    tp.CpuSetVerified = true;
-                                                } else {
-                                                    // 高-02: Read-back failed after write -> attempt immediate rollback, keep Dirty if rollback fails!
-                                                    errors++;
-                                                    RestoreTrackedVerified(tp, true, false, false);
-                                                }
-                                            } else {
-                                                tp.CpuSetDirty = false;
-                                                RemoveFromLedger(tp.Pid, tp.CreationTicks);
-                                                errors++;
-                                                lastErr = Marshal.GetLastWin32Error();
-                                            }
+                                            ApplyCpuSetsVerified(tp, topo.IsolatedCpuSetIds, ref errors, ref lastErr);
                                         } else if (!tp.OriginalCpuSetsKnown) {
-                                            errors++;
-                                            lastErr = Marshal.GetLastWin32Error();
+                                            errors++; lastErr = Marshal.GetLastWin32Error();
                                         }
 
                                         if (isRenderer && wantJobCap && !rendererJob.IsInvalid) {
@@ -888,19 +903,15 @@ namespace MateLite.Core {
                                         if (tp.HasAnyDirty || tp.JobAssigned) {
                                             tracked[p.Id] = tp;
                                             tp = null;
-                                        } else {
-                                            tp.Dispose();
-                                            tp = null;
                                         }
                                     } finally {
                                         if (!ownershipTaken) h.Dispose();
                                         if (tp != null) {
-                                            // 中-02: If partial rollback fails, ensure WAL still holds the failed record before disposing!
-                                            bool rbOk = RestoreTrackedVerified(tp, true, true, true);
-                                            if (!rbOk && tp.HasAnyDirty) {
-                                                try { UpsertLedgerStrict(tp.ToLedger()); } catch { }
-                                            }
-                                            tp.Dispose();
+                                            // M-R03: Nested try/finally guarantees handle disposal even if restore throws
+                                            try {
+                                                bool rbOk = RestoreTrackedVerified(tp, true, true, true);
+                                                if (!rbOk && tp.HasAnyDirty) { try { UpsertLedgerStrict(tp.ToLedger()); } catch { } }
+                                            } finally { tp.Dispose(); }
                                         }
                                     }
                                 } catch { }
@@ -908,6 +919,8 @@ namespace MateLite.Core {
                         } finally { foreach (var p in procs) p.Dispose(); }
                     }
 
+                    bool curCorrupt;
+                    int curUnresolved = CountUnresolvedInLedger(mySession, out curCorrupt);
                     lock (sync) {
                         status.Active = true;
                         status.WaitingGame = false;
@@ -917,8 +930,8 @@ namespace MateLite.Core {
                         status.JobRateCapActive = jobState == JobRateState.Enabled;
                         status.Errors = errors;
                         status.LastErrorCode = lastErr;
-                        status.FullyRestored = true;
-                        status.UnrestoredProcesses = 0;
+                        status.UnrestoredProcesses = curUnresolved;
+                        status.FullyRestored = curUnresolved == 0 && !curCorrupt;
                         status.State = errors > 0 && status.IsolatedProcesses == 0 ? "权限不足或应用失败" : "核心隔离生效中";
                         status.Detail = string.Format("已隔离 {0} 个进程至 {1} · 网页限速 {2} 个（{3}）· 保护 MediaSDK 推流",
                             status.IsolatedProcesses, topo.IsolatedRangeLabel, status.CappedRenderers,
@@ -929,16 +942,42 @@ namespace MateLite.Core {
             } finally {
                 running = false;
                 for (int attempt = 0; attempt < 4; attempt++) {
-                    deactivateAll();
-                    if (finalUnrestored == 0 && jobState == JobRateState.Disabled) break;
+                    try { deactivateAll(); } catch { }
+                    bool c;
+                    if (CountUnresolvedInLedger(mySession, out c) == 0 && !c && jobState == JobRateState.Disabled) break;
                     Thread.Sleep(200);
                 }
-                // 中-02: Dispose ALL remaining native handles cleanly even if restore failed
-                foreach (var tp in tracked.Values) tp.Dispose();
+                foreach (var tp in tracked.Values) { try { tp.Dispose(); } catch { } }
                 tracked.Clear();
-                if (!rendererJob.IsInvalid) rendererJob.Dispose();
+                if (!rendererJob.IsInvalid) { try { rendererJob.Dispose(); } catch { } }
             }
-            return (finalUnrestored == 0 && jobState == JobRateState.Disabled) ? 0 : 2;
+
+            // H-R05: Final exit code MUST consult actual unresolved WAL ledger count + Job state!
+            bool finalCorrupt;
+            int finalLedgerLeft = CountUnresolvedInLedger(mySession, out finalCorrupt);
+            return (finalLedgerLeft == 0 && !finalCorrupt && jobState == JobRateState.Disabled) ? 0 : 2;
+        }
+
+        static void ApplyCpuSetsVerified(TrackedProcess tp, uint[] targetSets, ref int errors, ref int lastErr) {
+            tp.CpuSetDirty = true;
+            tp.AppliedCpuSetIds = targetSets;
+            try { UpsertLedgerStrict(tp.ToLedger()); } catch { tp.CpuSetDirty = false; errors++; return; }
+
+            if (SetProcessDefaultCpuSets(tp.Handle, targetSets, (uint)targetSets.Length)) {
+                uint[] verify;
+                if (TryGetProcessCpuSets(tp.Handle, out verify) && CpuSetsEqual(targetSets, verify)) {
+                    tp.CpuSetVerified = true;
+                } else {
+                    errors++;
+                    RestoreTrackedVerified(tp, true, false, false);
+                }
+            } else {
+                tp.CpuSetDirty = false;
+                tp.AppliedCpuSetIds = new uint[0];
+                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
+                errors++;
+                lastErr = Marshal.GetLastWin32Error();
+            }
         }
 
         static void ApplyPriorityVerified(TrackedProcess tp, ref int errors, ref int lastErr) {
@@ -949,18 +988,12 @@ namespace MateLite.Core {
             try { UpsertLedgerStrict(tp.ToLedger()); } catch { tp.PriorityDirty = false; errors++; return; }
 
             if (SetPriorityClass(tp.Handle, BELOW_NORMAL_PRIORITY_CLASS)) {
-                if (GetPriorityClass(tp.Handle) == BELOW_NORMAL_PRIORITY_CLASS) {
-                    tp.PriorityVerified = true;
-                } else {
-                    // 高-02: Set succeeded but read-back failed -> rollback immediately, keep dirty if rollback fails
-                    errors++;
-                    RestoreTrackedVerified(tp, false, true, false);
-                }
+                if (GetPriorityClass(tp.Handle) == BELOW_NORMAL_PRIORITY_CLASS) tp.PriorityVerified = true;
+                else { errors++; RestoreTrackedVerified(tp, false, true, false); }
             } else {
                 tp.PriorityDirty = false;
-                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else RemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
-                errors++;
-                lastErr = Marshal.GetLastWin32Error();
+                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
+                errors++; lastErr = Marshal.GetLastWin32Error();
             }
         }
 
@@ -973,19 +1006,13 @@ namespace MateLite.Core {
 
             var eco = new PowerThrottling { Version = 1, ControlMask = 1, StateMask = 1 };
             if (SetProcessInformation(tp.Handle, 4, ref eco, 12)) {
-                // 中-03: Read back EcoQoS to verify!
                 var check = new PowerThrottling { Version = 1 };
-                if (GetProcessInformation(tp.Handle, 4, ref check, 12) && check.ControlMask == 1 && check.StateMask == 1) {
-                    tp.EcoVerified = true;
-                } else {
-                    errors++;
-                    RestoreTrackedVerified(tp, false, false, true);
-                }
+                if (GetProcessInformation(tp.Handle, 4, ref check, 12) && check.ControlMask == 1 && check.StateMask == 1) tp.EcoVerified = true;
+                else { errors++; RestoreTrackedVerified(tp, false, false, true); }
             } else {
                 tp.EcoDirty = false;
-                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else RemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
-                errors++;
-                lastErr = Marshal.GetLastWin32Error();
+                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
+                errors++; lastErr = Marshal.GetLastWin32Error();
             }
         }
 
@@ -994,201 +1021,237 @@ namespace MateLite.Core {
             if (topo.IsolatedCpuSetIds.Length == 0) throw new Exception("No isolated CPU Set IDs available");
             int mySession = Process.GetCurrentProcess().SessionId;
 
-            using (var proc = Process.Start(new ProcessStartInfo(AppPaths.SelfExe, "--sleep-child") {
-                UseShellExecute = false,
-                CreateNoWindow = true
-            })) {
+            using (var proc = Process.Start(new ProcessStartInfo(AppPaths.SelfExe, "--sleep-child") { UseShellExecute = false, CreateNoWindow = true })) {
                 try {
                     Thread.Sleep(250);
                     using (var h = new NativeHandle(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE | SYNCHRONIZE, false, proc.Id))) {
                         if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
 
-                        // 1. Empty CPU Sets roundtrip
-                        uint[] origEmpty;
-                        if (!TryGetProcessCpuSets(h, out origEmpty) || origEmpty.Length != 0) throw new Exception("Expected initial empty CPU sets");
-                        if (!SetProcessDefaultCpuSets(h, topo.IsolatedCpuSetIds, (uint)topo.IsolatedCpuSetIds.Length)) throw new Exception("Apply CPU sets failed");
-                        uint[] afterApply;
-                        if (!TryGetProcessCpuSets(h, out afterApply) || !CpuSetsEqual(topo.IsolatedCpuSetIds, afterApply)) throw new Exception("Verify applied CPU sets failed");
-                        if (!SetProcessDefaultCpuSets(h, null, 0)) throw new Exception("Restore empty CPU sets failed");
-
-                        // 2. Non-empty custom CPU Sets preservation
                         uint[] customOrig = new[] { topo.IsolatedCpuSetIds[0] };
                         if (!SetProcessDefaultCpuSets(h, customOrig, (uint)customOrig.Length)) throw new Exception("Seed custom CPU set failed");
-                        uint[] readOrig;
-                        if (!TryGetProcessCpuSets(h, out readOrig) || !CpuSetsEqual(customOrig, readOrig)) throw new Exception("Read custom CPU set failed");
-                        if (!SetProcessDefaultCpuSets(h, topo.IsolatedCpuSetIds, (uint)topo.IsolatedCpuSetIds.Length)) throw new Exception("Override custom CPU set failed");
-                        if (!SetProcessDefaultCpuSets(h, readOrig, (uint)readOrig.Length)) throw new Exception("Restore custom CPU set failed");
-                        uint[] verifyCustom;
-                        if (!TryGetProcessCpuSets(h, out verifyCustom) || !CpuSetsEqual(customOrig, verifyCustom)) throw new Exception("Original custom CPU set was lost!");
 
-                        // 3. 高-04: Corrupted ledger MUST NOT return IsClean==true!
+                        // H-R02 test: WAL upsert preserves first-seen OriginalCpuSetIds even if re-upserted with isolated sets!
+                        long birth;
+                        if (!TryReadCreationTime(h, out birth)) throw new Exception("Read birth failed");
+                        string img = QueryImagePath(h);
+                        UpsertLedgerStrict(new RecoveryRecord {
+                            Pid = proc.Id, SessionId = mySession, CreationTimeTicks = birth,
+                            ProcessName = proc.ProcessName, ImagePath = img,
+                            CpuSetDirty = true, OriginalCpuSetsKnown = true,
+                            OriginalCpuSetIds = customOrig, AppliedCpuSetIds = topo.IsolatedCpuSetIds
+                        });
+                        // Attempt to re-upsert with isolated sets as "original" -> MUST preserve customOrig!
+                        UpsertLedgerStrict(new RecoveryRecord {
+                            Pid = proc.Id, SessionId = mySession, CreationTimeTicks = birth,
+                            ProcessName = proc.ProcessName, ImagePath = img,
+                            CpuSetDirty = true, OriginalCpuSetsKnown = true,
+                            OriginalCpuSetIds = topo.IsolatedCpuSetIds, AppliedCpuSetIds = topo.IsolatedCpuSetIds
+                        });
+                        var preserved = TryFindExistingLedgerRecord(proc.Id, birth);
+                        if (preserved == null || !CpuSetsEqual(preserved.OriginalCpuSetIds, customOrig))
+                            throw new Exception("H-R02: WAL failed to preserve first-seen original CPU sets!");
+
+                        // Apply isolated sets & recover via WAL -> must restore back to customOrig!
+                        if (!SetProcessDefaultCpuSets(h, topo.IsolatedCpuSetIds, (uint)topo.IsolatedCpuSetIds.Length)) throw new Exception("Apply isolated sets failed");
+                        var rep = RecoverOrphanedEntries();
+                        if (!rep.IsClean) throw new Exception("WAL recovery failed");
+                        uint[] verifyCustom;
+                        if (!TryGetProcessCpuSets(h, out verifyCustom) || !CpuSetsEqual(verifyCustom, customOrig))
+                            throw new Exception("WAL did not restore exact customOrig!");
+
+                        // Restore to empty cleanly
+                        SetProcessDefaultCpuSets(h, null, 0);
+
+                        // Corrupted ledger guard
                         File.WriteAllText(AppPaths.RecoveryLedgerFile, "{corrupted_json", Encoding.UTF8);
                         var corruptRep = RecoverOrphanedEntries();
-                        if (corruptRep.IsClean || !corruptRep.LedgerCorrupted) throw new Exception("Corrupted ledger must be flagged as unclean!");
+                        if (corruptRep.IsClean || !corruptRep.LedgerCorrupted) throw new Exception("Corrupted ledger must be flagged!");
                         File.Delete(AppPaths.RecoveryLedgerFile);
 
-                        // 4. WAL Orphan recovery restores custom CPU Set -> empty + verifies image path & session
-                        long birth;
-                        if (!TryReadCreationTime(h, out birth)) throw new Exception("Read creation time failed");
-                        UpsertLedgerStrict(new RecoveryRecord {
-                            Pid = proc.Id,
-                            SessionId = mySession,
-                            CreationTimeTicks = birth,
-                            ProcessName = proc.ProcessName,
-                            ImagePath = QueryImagePath(h),
-                            CpuSetDirty = true,
-                            OriginalCpuSetsKnown = true,
-                            OriginalCpuSetIds = new uint[0]
-                        });
-                        var orphanRep = RecoverOrphanedEntries();
-                        if (!orphanRep.IsClean) throw new Exception("Orphan recovery failed: unresolved=" + orphanRep.UnresolvedProcesses);
-                        uint[] verifyOrphan;
-                        if (!TryGetProcessCpuSets(h, out verifyOrphan) || verifyOrphan.Length != 0) throw new Exception("Orphan recovery did not restore CPU sets");
-
-                        // 5. Named reusable Job Object: 100x toggle + cross-handle OpenJobObject disable recovery (高-03 & 高-06)
+                        // Named Job 100x toggle + cross-handle disable + initial state query (H-R04)
                         using (var job = new NativeHandle(CreateJobObject(IntPtr.Zero, SessionJobName(mySession)))) {
                             if (job.IsInvalid) throw new Exception("CreateJobObject failed");
                             if (!AssignProcessToJobObject(job, h)) throw new Exception("AssignProcessToJobObject failed");
                             bool wrote; int je;
                             for (int i = 0; i < 100; i++) {
-                                if (!ConfigureJobRate(job, true, 15, out wrote, out je)) throw new Exception("Job enable #" + i + " failed err=" + je);
-                                if (!ConfigureJobRate(job, false, 0, out wrote, out je)) throw new Exception("Job disable #" + i + " failed err=" + je);
+                                if (!ConfigureJobRate(job, true, 15, out wrote, out je)) throw new Exception("Job enable #" + i);
+                                if (!ConfigureJobRate(job, false, 0, out wrote, out je)) throw new Exception("Job disable #" + i);
                             }
-                            // Enable rate cap and verify RecoverOrphanedEntries disables it via OpenJobObject!
-                            if (!ConfigureJobRate(job, true, 15, out wrote, out je)) throw new Exception("Job enable before recovery failed");
+                            if (!ConfigureJobRate(job, true, 15, out wrote, out je)) throw new Exception("Job enable pre-recover");
+                            if (QueryJobRateState(job) != JobRateState.Enabled) throw new Exception("H-R04: QueryJobRateState failed");
                             var jobRec = RecoverOrphanedEntries();
-                            if (!jobRec.IsClean) throw new Exception("Named Job recovery failed");
-                            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION q; uint rl;
-                            if (!QueryInformationJobObject(job, JobObjectCpuRateControlInformation, out q, Marshal.SizeOf(typeof(JOBOBJECT_CPU_RATE_CONTROL_INFORMATION)), out rl) ||
-                                (q.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0)
-                                throw new Exception("Named Job rate cap was not disabled by orphan recovery!");
+                            if (!jobRec.IsClean || QueryJobRateState(job) != JobRateState.Disabled) throw new Exception("Named Job recovery failed");
                         }
-                        return string.Format("CPU Sets + Corrupted Ledger Guard + WAL Recovery + 100x Named Job OK ({0})", topo.IsolatedRangeLabel);
+                        return string.Format("Cross-Process WAL + Original Preservation + 100x Named Job OK ({0})", topo.IsolatedRangeLabel);
                     }
-                } finally {
-                    try { if (!proc.HasExited) proc.Kill(); } catch { }
-                }
+                } finally { try { if (!proc.HasExited) proc.Kill(); } catch { } }
             }
         }
     }
 
     /// <summary>
-    /// Fully async non-blocking Named Pipe client passing --root & --parent-birth (fixes 高-01, 高-04, 中-04).
+    /// UI-hosted NamedPipeServerStream client controller (eliminates Admin-Worker UAC Access Denied, fixes M-R04 & H-R03).
+    /// All lifecycle operations serialized by SemaphoreSlim.
     /// </summary>
     public sealed class IsolatorClient : IDisposable {
-        Process worker;
-        string pipeName;
+        readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
         readonly JavaScriptSerializer js = new JavaScriptSerializer();
+        Process worker;
+        NamedPipeServerStream serverPipe;
+        StreamReader pipeReader;
+        StreamWriter pipeWriter;
+
         public bool IsRunning { get { return worker != null && !worker.HasExited; } }
         public bool IsElevated { get; private set; }
         public IsolationStatus LastStatus { get; private set; }
 
-        public IsolatorClient() {
-            LastStatus = new IsolationStatus();
+        public IsolatorClient() { LastStatus = new IsolationStatus(); }
+
+        static PipeSecurity BuildCrossIntegrityPipeSecurity() {
+            var ps = new PipeSecurity();
+            var curUser = WindowsIdentity.GetCurrent().User;
+            if (curUser != null) ps.AddAccessRule(new PipeAccessRule(curUser, PipeAccessRights.FullControl, AccessControlType.Allow));
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
+            return ps;
         }
 
-        public Task StartAsync(IsolationPolicy initialPolicy, bool runAsAdmin) {
-            return Task.Run(() => StartBlocking(initialPolicy, runAsAdmin));
-        }
-
-        void StartBlocking(IsolationPolicy initialPolicy, bool runAsAdmin) {
-            StopBlocking();
-            pipeName = "MateLiteIso_" + Guid.NewGuid().ToString("N");
-            long birth = CoreIsolator.GetCurrentProcessBirthTicks();
-            string args = string.Format("--worker {0} {1} --parent-birth {2} --root \"{3}\"",
-                Process.GetCurrentProcess().Id, pipeName, birth, AppPaths.LocalRoot);
-            var psi = new ProcessStartInfo(AppPaths.SelfExe, args) {
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            if (runAsAdmin) psi.Verb = "runas";
-            worker = Process.Start(psi);
-            IsElevated = runAsAdmin;
-            Thread.Sleep(240);
-            var st = SyncWithTimeout(initialPolicy, 1500);
-            if (!IsRunning) throw new Exception("隔离后台进程未能正常启动或已提前退出。");
-            if (st.Errors > 0 && st.State.StartsWith("通信异常")) throw new Exception(st.State);
-        }
-
-        public Task<IsolationStatus> SyncAsync(IsolationPolicy policy, int timeoutMs = 1200) {
-            return Task.Run(() => SyncWithTimeout(policy, timeoutMs));
-        }
-
-        IsolationStatus SyncWithTimeout(IsolationPolicy policy, int timeoutMs) {
-            if (!IsRunning) {
-                LastStatus = new IsolationStatus { State = "隔离进程已退出", Errors = worker != null ? 1 : 0, FullyRestored = worker == null };
-                return LastStatus;
-            }
+        public async Task StartAsync(IsolationPolicy initialPolicy, bool runAsAdmin) {
+            await gate.WaitAsync().ConfigureAwait(false);
             try {
-                using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {
-                    client.Connect(Math.Min(timeoutMs, 800));
-                    using (var writer = new StreamWriter(client, Encoding.UTF8, 4096, true))
-                    using (var reader = new StreamReader(client, Encoding.UTF8, false, 4096, true)) {
-                        var writeTask = writer.WriteLineAsync(js.Serialize(policy));
-                        if (!writeTask.Wait(timeoutMs)) throw new TimeoutException("IPC 写入超时");
-                        writer.Flush();
+                StopInternal();
+                string pipeName = "MateLiteIso_" + Guid.NewGuid().ToString("N");
+                serverPipe = new NamedPipeServerStream(
+                    pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Message,
+                    PipeOptions.Asynchronous, 4096, 4096, BuildCrossIntegrityPipeSecurity());
 
-                        var readTask = reader.ReadLineAsync();
-                        if (!readTask.Wait(timeoutMs)) throw new TimeoutException("IPC 读取超时");
-                        string reply = readTask.Result;
-                        if (!string.IsNullOrEmpty(reply)) {
-                            var s = js.Deserialize<IsolationStatus>(reply);
-                            if (s != null) LastStatus = s;
-                        }
-                    }
+                var waitConnTask = Task.Factory.FromAsync(serverPipe.BeginWaitForConnection, serverPipe.EndWaitForConnection, null);
+
+                long birth = CoreIsolator.GetCurrentProcessBirthTicks();
+                string args = string.Format("--worker {0} {1} --parent-birth {2} --worker-root \"{3}\"",
+                    Process.GetCurrentProcess().Id, pipeName, birth, AppPaths.LocalRoot);
+                var psi = new ProcessStartInfo(AppPaths.SelfExe, args) {
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                if (runAsAdmin) psi.Verb = "runas";
+                worker = Process.Start(psi);
+                IsElevated = runAsAdmin;
+
+                var completed = await Task.WhenAny(waitConnTask, Task.Delay(10000)).ConfigureAwait(false);
+                if (completed != waitConnTask) {
+                    StopInternal();
+                    throw new TimeoutException("隔离后台进程连接超时（请确认 UAC 授权或检查安全软件拦截）。");
                 }
+                await waitConnTask.ConfigureAwait(false);
+
+                pipeReader = new StreamReader(serverPipe, Encoding.UTF8, false, 4096, true);
+                pipeWriter = new StreamWriter(serverPipe, Encoding.UTF8, 4096, true);
+
+                var st = await ExchangeInternalAsync(initialPolicy, 2000).ConfigureAwait(false);
+                if (!IsRunning) throw new Exception("隔离后台进程已提前退出。");
+                LastStatus = st;
+            } catch {
+                StopInternal();
+                throw;
+            } finally { gate.Release(); }
+        }
+
+        public async Task<IsolationStatus> SyncAsync(IsolationPolicy policy, int timeoutMs = 1500) {
+            if (!await gate.WaitAsync(300).ConfigureAwait(false)) return LastStatus;
+            try {
+                if (!IsRunning || serverPipe == null || !serverPipe.IsConnected) {
+                    LastStatus = new IsolationStatus { State = "隔离进程已退出", Errors = worker != null ? 1 : 0, FullyRestored = worker == null };
+                    return LastStatus;
+                }
+                LastStatus = await ExchangeInternalAsync(policy, timeoutMs).ConfigureAwait(false);
+                return LastStatus;
             } catch (Exception ex) {
-                if (worker == null || worker.HasExited) {
-                    LastStatus = new IsolationStatus { State = "隔离进程已退出", Errors = 1, FullyRestored = false };
-                } else {
-                    LastStatus = new IsolationStatus { State = "通信异常：" + ex.Message, Errors = 1 };
-                }
-            }
-            return LastStatus;
+                LastStatus = new IsolationStatus { State = "通信异常：" + ex.Message, Errors = 1, FullyRestored = false };
+                return LastStatus;
+            } finally { gate.Release(); }
         }
 
-        public Task<bool> StopAsync() {
-            return Task.Run(() => StopBlocking());
+        async Task<IsolationStatus> ExchangeInternalAsync(IsolationPolicy policy, int timeoutMs) {
+            var writeTask = pipeWriter.WriteLineAsync(js.Serialize(policy));
+            if (await Task.WhenAny(writeTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != writeTask) throw new TimeoutException("IPC 写入超时");
+            await writeTask.ConfigureAwait(false);
+            await pipeWriter.FlushAsync().ConfigureAwait(false);
+
+            var readTask = pipeReader.ReadLineAsync();
+            if (await Task.WhenAny(readTask, Task.Delay(timeoutMs)).ConfigureAwait(false) != readTask) throw new TimeoutException("IPC 读取超时");
+            string reply = await readTask.ConfigureAwait(false);
+            if (string.IsNullOrEmpty(reply)) throw new IOException("隔离后台断开连接");
+            var s = js.Deserialize<IsolationStatus>(reply);
+            return s ?? LastStatus;
         }
 
-        bool StopBlocking() {
+        public async Task<bool> StopAsync() {
+            await gate.WaitAsync().ConfigureAwait(false);
+            try {
+                return await Task.Run(() => StopInternal()).ConfigureAwait(false);
+            } finally { gate.Release(); }
+        }
+
+        bool StopInternal() {
             bool verifiedClean = true;
+            bool workerStillAlive = false;
             if (worker != null) {
                 try {
+                    if (!worker.HasExited && serverPipe != null && serverPipe.IsConnected && pipeWriter != null) {
+                        try {
+                            ExchangeInternalAsync(new IsolationPolicy { StopRequested = true }, 1500).Wait(1800);
+                        } catch { }
+                    }
+                    DisposePipe();
                     if (!worker.HasExited) {
-                        SyncWithTimeout(new IsolationPolicy { StopRequested = true }, 1500);
                         if (!worker.WaitForExit(5000)) {
                             verifiedClean = false;
-                            try { worker.Kill(); worker.WaitForExit(1000); } catch { }
+                            try { worker.Kill(); worker.WaitForExit(1500); } catch { }
                         }
                     }
-                    // 高-04: ALWAYS check ExitCode even if worker had ALREADY exited before Stop was called!
-                    if (worker.HasExited) {
+                    if (!worker.HasExited) {
+                        workerStillAlive = true;
+                        verifiedClean = false;
+                    } else {
                         try { if (worker.ExitCode != 0) verifiedClean = false; }
                         catch { verifiedClean = false; }
-                    } else {
-                        verifiedClean = false;
                     }
                 } catch { verifiedClean = false; }
                 finally {
                     worker.Dispose();
                     worker = null;
                 }
+            } else {
+                DisposePipe();
             }
-            var rec = CoreIsolator.RecoverOrphanedEntries();
-            if (!rec.IsClean) verifiedClean = false;
+
+            // H-R03: Only run orphan recovery when old worker is confirmed exited (no concurrent race!)
+            int leftover = 0;
+            if (!workerStillAlive) {
+                var rec = CoreIsolator.RecoverOrphanedEntries();
+                if (!rec.IsClean) verifiedClean = false;
+                leftover = rec.UnresolvedProcesses;
+            }
 
             IsElevated = false;
             LastStatus = new IsolationStatus {
                 State = verifiedClean ? "未开启" : "部分还原未确认",
                 FullyRestored = verifiedClean,
-                UnrestoredProcesses = rec.UnresolvedProcesses
+                UnrestoredProcesses = leftover
             };
             return verifiedClean;
         }
 
+        void DisposePipe() {
+            if (pipeWriter != null) { try { pipeWriter.Dispose(); } catch { } pipeWriter = null; }
+            if (pipeReader != null) { try { pipeReader.Dispose(); } catch { } pipeReader = null; }
+            if (serverPipe != null) { try { serverPipe.Dispose(); } catch { } serverPipe = null; }
+        }
+
         public void Dispose() {
-            StopBlocking();
+            gate.Wait();
+            try { StopInternal(); }
+            finally { gate.Release(); gate.Dispose(); }
         }
     }
 }

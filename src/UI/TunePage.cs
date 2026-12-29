@@ -89,13 +89,8 @@ namespace MateLite.UI {
                 "编码预设", Theme.CyanSoft, Theme.Cyan,
                 host.Config.OptimizeNvencPreset, v => SavePolicy(c => c.OptimizeNvencPreset = v), out dummy));
             c2.Children.Add(Theme.SettingRow(
-                "停用常驻特效合成器（useEffectComposer）与飞行礼物",
-                "无需伴侣内置美颜/AR 贴纸时关闭特效合成器配置项，应用后请核对画面与实测 3D 变化。",
-                "合成减负", Theme.EmeraldSoft, Theme.Emerald,
-                host.Config.DisableEffectComposer, v => SavePolicy(c => c.DisableEffectComposer = v), out dummy));
-            c2.Children.Add(Theme.SettingRow(
-                "关闭 5 项后台 AI 分析流与礼物/活动动效",
-                "关闭精彩时刻/AI 评论/语音触发及消息动效渲染开关。",
+                "关闭 5 项后台 AI 分析流、飞行礼物与消息动效",
+                "关闭精彩时刻/AI 评论/语音触发、useLynxFlyMicGift 及消息动效渲染开关。",
                 "界面精简", Theme.WellBg, Theme.InkSoft,
                 host.Config.DisableAiAndGifts, v => SavePolicy(c => c.DisableAiAndGifts = v), out dummy));
             c2.Children.Add(Theme.SettingRow(
@@ -127,10 +122,15 @@ namespace MateLite.UI {
                 "GPU 优先级", Theme.RoseSoft, Theme.Rose,
                 host.Config.DisableVtsGpuPriority, v => SavePolicy(c => c.DisableVtsGpuPriority = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "降低面捕输入分辨率与追踪档位（仅降不升）",
-                "当当前分辨率高于目标值时下调至 720p/480p 并将 Level_6 调整为 Level_4；应用后请核对眨眼与口型精度。",
-                "面捕输入", Theme.EmeraldSoft, Theme.Emerald,
+                "降低面捕输入分辨率（宽高双校验，仅降不升）",
+                "仅当当前宽高均大于等于目标值时才下调至 720p/480p（绝不拉宽竖屏摄像头）。",
+                "面捕分辨率", Theme.EmeraldSoft, Theme.Emerald,
                 host.Config.DownscaleVtsWebcam, v => SavePolicy(c => c.DownscaleVtsWebcam = v), out dummy));
+            c3.Children.Add(Theme.SettingRow(
+                "降低面捕追踪档位（Level_6 → Level_4）",
+                "独立于分辨率的追踪质量开关；应用后请核对眨眼与口型精度。",
+                "追踪档位", Theme.WellBg, Theme.InkSoft,
+                host.Config.LowerVtsTrackingQuality, v => SavePolicy(c => c.LowerVtsTrackingQuality = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
                 "窗口分辨率等比缩至 1280×720 边界内",
                 "保持原宽高比缩小超大窗口（不放大竖屏/小窗口），减少高分辨率透明纹理缩放开销。",
@@ -216,14 +216,14 @@ namespace MateLite.UI {
             loading = true;
             try {
                 var m = MateOptimizer.Inspect();
-                string effTxt = !m.UseEffectComposer.HasValue ? "未知" : (m.UseEffectComposer.Value ? "开" : "关");
+                string flyTxt = !m.UseLynxFlyMicGift.HasValue ? "未知" : (m.UseLynxFlyMicGift.Value ? "开" : "关");
                 string mWarn = string.IsNullOrEmpty(m.AuditWarning) ? "" : "\n⚠ " + m.AuditWarning;
                 mateAuditText.Text = m.Installed
-                    ? string.Format("版本 {0} · 输出 {1} @ {2} · {3} ({4}) · 预设 {5}\n特效合成器：{6} · AI 流：{7} · 礼物动效：{8} · 捕获：{9}{10}",
+                    ? string.Format("版本 {0} · 输出 {1} @ {2} · {3} ({4}) · 预设 {5}\n飞行礼物：{6} · AI 流：{7} · 礼物动效：{8} · 捕获：{9}{10}",
                         string.IsNullOrEmpty(m.Version) ? "未知" : m.Version,
                         m.Resolution, m.Fps >= 0 ? m.Fps + " FPS" : "未知",
                         m.Encoder, m.Bitrate >= 0 ? m.Bitrate + " kbps" : "未知", m.Preset,
-                        effTxt,
+                        flyTxt,
                         m.EnabledAiCount >= 0 ? m.EnabledAiCount + "/5" : "未知",
                         m.EnabledGiftAnimCount >= 0 ? m.EnabledGiftAnimCount + "/8" : "未知",
                         m.CaptureSummary, mWarn)

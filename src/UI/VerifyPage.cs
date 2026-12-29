@@ -244,21 +244,35 @@ namespace MateLite.UI {
                         meter.Sample(gameProc, live2d);
                         rtss.ResetCursor();
                         int dummyDrop = 0;
-                        if (needGameFg) rtss.PollInto(null, ref dummyDrop); // prime cursor only
-                        baselineReady = true;
+                        if (needGameFg) rtss.PollInto(null, ref dummyDrop);
                         host.Dispatcher.BeginInvoke(new Action(() => {
                             progressText.Text = "正在建立稳态采样基线…";
                         }));
-                        Thread.Sleep(1000);
+                        // H-R11: Monitor foreground every 50ms during baseline stabilization instead of blind Sleep(1000)
+                        bool stayedWarm = true;
+                        for (int w = 0; w < 20 && !token.IsCancellationRequested; w++) {
+                            int checkPid;
+                            if (needGameFg && (!TryGetForegroundGamePid(gameProc, mySession, out checkPid) || checkPid != fgPid)) {
+                                stayedWarm = false;
+                                break;
+                            }
+                            Thread.Sleep(50);
+                        }
+                        if (!stayedWarm || token.IsCancellationRequested) {
+                            meter.ResetBaselines();
+                            rtss.ResetCursor();
+                            continue;
+                        }
+                        baselineReady = true;
                         continue;
                     }
 
-                    // Slice-local RTSS frame buffer (fixes 高-11)
+                    // H-R11: 50ms fine foreground polling + slice-local RTSS frame buffer
                     var sliceFrames = new List<double>();
                     int sliceDropped = 0;
                     bool stayedFg = true;
                     double remaining = Math.Max(0.3, 60.0 - validSec);
-                    int steps = Math.Max(2, Math.Min(10, (int)Math.Ceiling(remaining / 0.15)));
+                    int steps = Math.Max(6, Math.Min(30, (int)Math.Ceiling(remaining / 0.05)));
 
                     for (int k = 0; k < steps && !token.IsCancellationRequested; k++) {
                         int checkPid;
@@ -266,8 +280,8 @@ namespace MateLite.UI {
                             stayedFg = false;
                             break;
                         }
-                        Thread.Sleep(150);
-                        if (needGameFg) rtss.PollInto(sliceFrames, ref sliceDropped);
+                        Thread.Sleep(50);
+                        if (needGameFg && (k % 3 == 2 || k == steps - 1)) rtss.PollInto(sliceFrames, ref sliceDropped);
                     }
 
                     if (!stayedFg || token.IsCancellationRequested) {
@@ -316,6 +330,9 @@ namespace MateLite.UI {
                 string streamApp = samples.GroupBy(x => x.Snap.StreamApp)
                     .OrderByDescending(g => g.Sum(x => x.WeightSec)).First().Key;
                 bool hadMixed = samples.Any(x => x.Snap.StreamApp == "伴侣 + OBS");
+                // H-R10: Detect sequential streaming app switch or mid-run exit!
+                bool hadSwitch = samples.Select(x => x.Snap.StreamApp).Distinct().Count() > 1;
+                double streamPresentSec = samples.Where(x => x.Snap.StreamApp == "伴侣" || x.Snap.StreamApp == "OBS").Sum(x => x.WeightSec);
                 string adapter = samples.Select(x => x.Snap.GpuAdapterLuid).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
 
                 double validCpuSec = samples.Where(x => x.Snap.PipelineCpuComplete).Sum(x => x.WeightSec);
@@ -332,6 +349,8 @@ namespace MateLite.UI {
                     Live2DEnabled = live2d,
                     StreamApp = streamApp,
                     HadMixedApps = hadMixed,
+                    HadStreamAppSwitch = hadSwitch,
+                    StreamAppPresentRatio = validSec > 0 ? streamPresentSec / validSec : 0,
                     GpuAdapterLuid = adapter,
                     IsolationOn = isoStartedAny,
                     IsolationActiveRatio = validSec > 0 ? activeIsoSec / validSec : 0,

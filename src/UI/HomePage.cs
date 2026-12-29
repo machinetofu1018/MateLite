@@ -200,6 +200,11 @@ namespace MateLite.UI {
             bindingGames = true;
             try {
                 discoveredGames = MateOptimizer.DiscoverGames();
+                // L-R06: Always include currently configured game if not auto-discovered so UI & config never diverge!
+                if (!string.IsNullOrWhiteSpace(host.Config.GameProcess) &&
+                    !discoveredGames.Any(x => string.Equals(x.Item1, host.Config.GameProcess, StringComparison.OrdinalIgnoreCase))) {
+                    discoveredGames.Insert(0, Tuple.Create(host.Config.GameProcess, host.Config.GameProcess + "（当前配置）"));
+                }
                 gamePicker.Items.Clear();
                 foreach (var g in discoveredGames) gamePicker.Items.Add(g.Item2);
                 var match = discoveredGames.FirstOrDefault(x => string.Equals(x.Item1, host.Config.GameProcess, StringComparison.OrdinalIgnoreCase));
@@ -254,15 +259,15 @@ namespace MateLite.UI {
 
             kpiValues[0].Text = BenchStorage.Fmt(snap.StreamPipelineCpu, "%");
             kpiSub[0].Text = snap.StreamApp + (host.Config.UseLive2D ? " + Live2D" : "");
-            if (snap.StreamPipelineCpu >= 0) sparks[0].Push(snap.StreamPipelineCpu);
+            sparks[0].Push(snap.StreamPipelineCpu); // L-R03: Push <0 as explicit gap break
 
             kpiValues[1].Text = BenchStorage.Fmt(snap.StreamPipelineGpu3D, "%");
             kpiSub[1].Text = snap.UsedVramMB >= 0 ? "已用显存 " + snap.UsedVramMB.ToString("F0") + " MB（主适配器 3D）" : "主适配器 3D 引擎占比";
-            if (snap.StreamPipelineGpu3D >= 0) sparks[1].Push(snap.StreamPipelineGpu3D);
+            sparks[1].Push(snap.StreamPipelineGpu3D);
 
             kpiValues[2].Text = BenchStorage.Fmt(snap.NvmlGpuEncode, "%");
             kpiSub[2].Text = "NVML 编码引擎（设备 0）";
-            if (snap.NvmlGpuEncode >= 0) sparks[2].Push(snap.NvmlGpuEncode);
+            sparks[2].Push(snap.NvmlGpuEncode);
 
             kpiValues[3].Text = string.Format("{0} / {1}",
                 snap.SystemCpu >= 0 ? snap.SystemCpu.ToString("F0") + "%" : "—",
@@ -270,7 +275,7 @@ namespace MateLite.UI {
             kpiSub[3].Text = snap.FreeRamMB >= 0
                 ? string.Format("可用内存 {0:F1} GB · 工具 {1}", snap.FreeRamMB / 1024.0, BenchStorage.Fmt(snap.ToolCpu, "%"))
                 : "系统总负载";
-            if (snap.SystemCpu >= 0) sparks[3].Push(snap.SystemCpu);
+            sparks[3].Push(snap.SystemCpu);
 
             areaChart.Push(snap.TimestampUtc, snap.StreamPipelineCpu, snap.StreamPipelineGpu3D);
 
@@ -299,7 +304,7 @@ namespace MateLite.UI {
                 Grid.SetColumn(stPill, 1); g.Children.Add(stPill);
 
                 string cpuColor = c.CpuPercent >= 6 ? Theme.Rose : (c.CpuPercent >= 3 ? Theme.Amber : Theme.Cyan);
-                var cpuBar = Charts.InlineMeter(c.CpuPercent, 15.0, "%", cpuColor, c.Running && c.Key != "game" && c.CpuSampleFailed && c.CpuPercent < 0);
+                var cpuBar = Charts.InlineMeter(c.CpuSampleFailed ? -1 : c.CpuPercent, 15.0, "%", cpuColor, c.Running && c.Key != "game" && c.CpuSampleFailed);
                 cpuBar.Margin = new Thickness(0, 0, 14, 0);
                 Grid.SetColumn(cpuBar, 2); g.Children.Add(cpuBar);
 

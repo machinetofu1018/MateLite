@@ -11,7 +11,7 @@ using System.Web.Script.Serialization;
 namespace MateLite.Core {
     public sealed class MateAudit {
         public bool Installed;
-        public string AuditWarning = ""; // 低-05: explicit parse/format warning instead of silent false/0
+        public string AuditWarning = "";
         public string Version = "";
         public string Resolution = "未知";
         public int Fps = -1;
@@ -22,7 +22,6 @@ namespace MateLite.Core {
         public int Bitrate = -1;
         public bool? LookAhead;
         public bool? PsychoVisual;
-        public bool? UseEffectComposer;
         public bool? UseLynxFlyMicGift;
         public int EnabledAiCount = -1;
         public int EnabledGiftAnimCount = -1;
@@ -35,17 +34,13 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// Hardened structured-JSON optimizer for Douyin Live Companion (fixes 中-07, 中-08, 中-09, 中-10, 低-05).
-    /// - Strict string/bool/exact-integer type validation (never rounds 29.97/59.94 to 30/60).
-    /// - Strict non-conflicting NVENC encoder verification.
-    /// - Captures baseline SHA-256 on every PlannedFileWrite for TOCTOU protection.
+    /// Hardened structured-JSON optimizer for Douyin Live Companion (0.6.3).
+    /// - Removed proven-ineffective useEffectComposer toggle (reset by companion on restart).
+    /// - Strict type checking distinguishes missing encoder fields vs invalid non-string types (fixes M-R12).
     /// </summary>
     public static class MateOptimizer {
         public const string Scope = "mate";
         static readonly string[] HigherNvencPresets = { "p5", "p6", "p7" };
-        public static readonly HashSet<string> AllowedBackupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            "settings.json", "live-atom-settings.json", "mateLabStore.json", "messageStyleStore.json", "sourceStore.json"
-        };
 
         static string SettingsPath(string appData) { return Path.Combine(appData, @"storage\settings.json"); }
         static string AtomPath(string appData) { return Path.Combine(appData, @"storage\live-atom-settings.json"); }
@@ -72,30 +67,45 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Strict non-conflicting NVENC verification (fixes 中-09).
-        /// Rejects contradictory encoderCore vs newVideoEnc and non-string values.
+        /// Strict non-conflicting NVENC verification; rejects wrong non-string types on ANY encoder field (fixes M-R12).
         /// </summary>
         static bool IsStrictNvencEncoder(Dictionary<string, object> d) {
             if (d == null) return false;
-            string core = StrictStr(d, "encoderCore");
-            string enc = StrictStr(d, "newVideoEnc");
-            if (string.IsNullOrEmpty(enc)) enc = StrictStr(d, "videoEnc");
+            string core, newEnc, oldEnc;
+            if (!TryStrictOptionalString(d, "encoderCore", out core)) return false;
+            if (!TryStrictOptionalString(d, "newVideoEnc", out newEnc)) return false;
+            if (!TryStrictOptionalString(d, "videoEnc", out oldEnc)) return false;
 
             bool corePresent = !string.IsNullOrEmpty(core);
-            bool encPresent = !string.IsNullOrEmpty(enc);
-            if (!corePresent && !encPresent) return false;
+            bool newEncPresent = !string.IsNullOrEmpty(newEnc);
+            bool oldEncPresent = !string.IsNullOrEmpty(oldEnc);
+            if (!corePresent && !newEncPresent && !oldEncPresent) return false;
 
-            bool coreIsNvenc = corePresent && string.Equals(core, "NVENC", StringComparison.OrdinalIgnoreCase);
-            bool encIsNvenc = encPresent && (
-                string.Equals(enc, "HEVC_NVENC_EX", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(enc, "H264_NVENC_EX", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(enc, "NVENC_H264", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(enc, "NVENC_HEVC", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(enc, "AV1_NVENC_EX", StringComparison.OrdinalIgnoreCase));
+            Func<string, bool> isKnownNvenc = s =>
+                string.Equals(s, "HEVC_NVENC_EX", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "H264_NVENC_EX", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "NVENC_H264", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "NVENC_HEVC", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "AV1_NVENC_EX", StringComparison.OrdinalIgnoreCase);
 
-            if (corePresent && !coreIsNvenc) return false;
-            if (encPresent && !encIsNvenc) return false;
-            return coreIsNvenc || encIsNvenc;
+            bool coreOk = corePresent && string.Equals(core, "NVENC", StringComparison.OrdinalIgnoreCase);
+            bool newOk = newEncPresent && isKnownNvenc(newEnc);
+            bool oldOk = oldEncPresent && isKnownNvenc(oldEnc);
+
+            if (corePresent && !coreOk) return false;
+            if (newEncPresent && !newOk) return false;
+            if (oldEncPresent && !oldOk) return false;
+            return coreOk || newOk || oldOk;
+        }
+
+        static bool TryStrictOptionalString(Dictionary<string, object> d, string key, out string val) {
+            val = null;
+            object raw;
+            if (!d.TryGetValue(key, out raw) || raw == null) return true; // genuinely absent or JSON null
+            string s = raw as string;
+            if (s == null) return false; // M-R12: present with non-string type -> reject!
+            val = s;
+            return true;
         }
 
         public static MateAudit Inspect(string customAppData = null) {
@@ -131,7 +141,6 @@ namespace MateLite.Core {
                 a.Preset = string.IsNullOrEmpty(preset) ? "未知" : preset;
                 a.LookAhead = StrictBool(s, "lookAhead");
                 a.PsychoVisual = StrictBool(s, "psychoVisualTuning");
-                a.UseEffectComposer = StrictBool(s, "useEffectComposer");
                 a.UseLynxFlyMicGift = StrictBool(s, "useLynxFlyMicGift");
             } catch (Exception ex) { warns.Add("settings.json 解析异常(" + ex.Message + ")"); }
 
@@ -173,8 +182,8 @@ namespace MateLite.Core {
                                 if (!seen.Add(exe)) a.DuplicateGameSources++;
                                 if (StrictBool(item, "visible") == false) a.HiddenGameSources++;
                                 bool? lim = StrictBool(pl, "fpsLimit");
-                                double fps;
-                                bool hasFps = TryExactNumber(pl != null && pl.ContainsKey("fps") ? pl["fps"] : null, out fps);
+                                double fps = 0;
+                                bool hasFps = pl != null && pl.ContainsKey("fps") && TryExactNumber(pl["fps"], out fps);
                                 labels.Add(string.Format("{0}({1})", Path.GetFileNameWithoutExtension(exe),
                                     lim == true && hasFps ? fps.ToString("0.##") + "fps" : (lim == false ? "未限帧" : "未知")));
                             }
@@ -197,13 +206,11 @@ namespace MateLite.Core {
 
             var js = NewJson();
             int exactOutputFps = 0;
-            bool hasExactOutputFps = false;
 
-            // 1. settings.json
             byte[] settingsBytes = File.ReadAllBytes(SettingsPath(appData));
             var settingsDict = js.Deserialize<Dictionary<string, object>>(DecodeUtf8(settingsBytes));
             if (settingsDict == null) throw new InvalidDataException("settings.json 格式无效");
-            hasExactOutputFps = TryGetExactInt(settingsDict, "fps", out exactOutputFps);
+            bool hasExactOutputFps = TryGetExactInt(settingsDict, "fps", out exactOutputFps);
             bool settingsChanged = false;
 
             if (cfg.OptimizeNvencPreset && IsStrictNvencEncoder(settingsDict)) {
@@ -224,26 +231,15 @@ namespace MateLite.Core {
                     changeNotes.Add("关闭 PsychoVisualTuning");
                 }
             }
-            if (cfg.DisableEffectComposer) {
-                bool effChanged = false;
-                if (StrictBool(settingsDict, "useEffectComposer") == true) {
-                    settingsDict["useEffectComposer"] = false;
-                    effChanged = true;
-                }
-                if (StrictBool(settingsDict, "useLynxFlyMicGift") == true) {
-                    settingsDict["useLynxFlyMicGift"] = false;
-                    effChanged = true;
-                }
-                if (effChanged) {
-                    settingsChanged = true;
-                    changeNotes.Add("停用特效合成器/飞行礼物");
-                }
+            if (cfg.DisableAiAndGifts && StrictBool(settingsDict, "useLynxFlyMicGift") == true) {
+                settingsDict["useLynxFlyMicGift"] = false;
+                settingsChanged = true;
+                changeNotes.Add("关闭飞行礼物动效");
             }
             if (settingsChanged) {
                 planned.Add(MakeWrite("settings.json", SettingsPath(appData), settingsBytes, js.Serialize(settingsDict)));
             }
 
-            // 2. live-atom-settings.json (strictly VIDEO["0"]["videoCoderSetting"] when NVENC, 中-09 & 低-05)
             if (cfg.OptimizeNvencPreset && File.Exists(AtomPath(appData))) {
                 byte[] atomBytes = File.ReadAllBytes(AtomPath(appData));
                 var atomRoot = js.Deserialize<Dictionary<string, object>>(DecodeUtf8(atomBytes));
@@ -261,7 +257,6 @@ namespace MateLite.Core {
                 }
             }
 
-            // 3. mateLabStore.json & messageStyleStore.json
             if (cfg.DisableAiAndGifts) {
                 if (File.Exists(MateLabPath(appData))) {
                     byte[] labBytes = File.ReadAllBytes(MateLabPath(appData));
@@ -295,7 +290,6 @@ namespace MateLite.Core {
                 }
             }
 
-            // 4. sourceStore.json: ONLY align when outputFps is strictly exact integer 30 or 60, and payload has valid fpsLimit/fps types (fixes 中-10)
             if (cfg.AlignCapture60 && hasExactOutputFps && (exactOutputFps == 30 || exactOutputFps == 60) && File.Exists(SourcePath(appData))) {
                 byte[] srcBytes = File.ReadAllBytes(SourcePath(appData));
                 var srcRoot = js.Deserialize<Dictionary<string, object>>(DecodeUtf8(srcBytes));
@@ -319,7 +313,6 @@ namespace MateLite.Core {
                             string exe = Path.GetFileName(StrictStr(pl, "exe") ?? "");
                             if (string.IsNullOrEmpty(exe) || !targets.Any(t => string.Equals(t, exe, StringComparison.OrdinalIgnoreCase))) continue;
 
-                            // 中-10: Require existing bool fpsLimit & numeric fps (do not invent/overwrite unexpected field types!)
                             bool? curLim = StrictBool(pl, "fpsLimit");
                             double curFps = 0;
                             bool hasFps = pl.ContainsKey("fps") && TryExactNumber(pl["fps"], out curFps);
@@ -357,7 +350,7 @@ namespace MateLite.Core {
             if (!skipProcessCheck && IsMateRunning())
                 throw new Exception("请先完全退出「抖音直播伴侣」，再执行配置还原。");
             string appData = customAppData ?? AppPaths.MateAppData;
-            int n = BackupStore.RestoreLatestSnapshot(Scope, appData, AllowedBackupKeys);
+            int n = BackupStore.RestoreLatestSnapshot(Scope, appData);
             return n == 0 ? "没有可还原的伴侣操作快照。" : string.Format("已还原最近一次优化前的 {0} 个伴侣配置文件。", n);
         }
 
@@ -435,35 +428,23 @@ namespace MateLite.Core {
 
         static PlannedFileWrite MakeWrite(string key, string path, byte[] origBytes, string newJson) {
             return new PlannedFileWrite {
-                Key = key,
-                TargetPath = path,
+                Key = key, TargetPath = path,
                 ExpectedOriginalSha256 = BackupStore.Sha256Hex(origBytes),
                 NewBytes = new UTF8Encoding(false).GetBytes(newJson)
             };
         }
 
-        static string DecodeUtf8(byte[] bytes) {
-            return new UTF8Encoding(false, true).GetString(bytes).TrimStart('\ufeff');
-        }
-
+        static string DecodeUtf8(byte[] bytes) { return new UTF8Encoding(false, true).GetString(bytes).TrimStart('\ufeff'); }
         static string ReadText(string path) { return DecodeUtf8(File.ReadAllBytes(path)); }
-
         static Dictionary<string, object> GetDict(Dictionary<string, object> d, string k) {
-            object v;
-            return d != null && !string.IsNullOrEmpty(k) && d.TryGetValue(k, out v) ? v as Dictionary<string, object> : null;
+            object v; return d != null && !string.IsNullOrEmpty(k) && d.TryGetValue(k, out v) ? v as Dictionary<string, object> : null;
         }
-
         static string StrictStr(Dictionary<string, object> d, string k) {
-            object v;
-            return d != null && d.TryGetValue(k, out v) ? v as string : null;
+            object v; return d != null && d.TryGetValue(k, out v) ? v as string : null;
         }
-
         static bool? StrictBool(Dictionary<string, object> d, string k) {
-            object v;
-            if (d != null && d.TryGetValue(k, out v) && v is bool) return (bool)v;
-            return null;
+            object v; return d != null && d.TryGetValue(k, out v) && v is bool ? (bool?)v : null;
         }
-
         static bool TryExactNumber(object v, out double num) {
             num = 0;
             if (v is int) { num = (int)v; return true; }
@@ -473,7 +454,6 @@ namespace MateLite.Core {
             if (v is float) { float f = (float)v; if (float.IsNaN(f) || float.IsInfinity(f)) return false; num = f; return true; }
             return false;
         }
-
         static bool TryExactInt(object v, out int result) {
             result = 0;
             if (v is int) { result = (int)v; return true; }
@@ -482,11 +462,8 @@ namespace MateLite.Core {
             if (v is double) { double d = (double)v; if (double.IsNaN(d) || double.IsInfinity(d) || Math.Floor(d) != d || d < int.MinValue || d > int.MaxValue) return false; result = (int)d; return true; }
             return false;
         }
-
         static bool TryGetExactInt(Dictionary<string, object> d, string k, out int result) {
-            result = 0;
-            object v;
-            return d != null && d.TryGetValue(k, out v) && TryExactInt(v, out result);
+            result = 0; object v; return d != null && d.TryGetValue(k, out v) && TryExactInt(v, out result);
         }
     }
 }

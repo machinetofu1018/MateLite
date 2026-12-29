@@ -52,6 +52,8 @@ namespace MateLite.Core {
         public bool Live2DEnabled;
         public string StreamApp = "未知";
         public bool HadMixedApps;
+        public bool HadStreamAppSwitch; // H-R10: detects sequential Companion <-> OBS switch or mid-run exit
+        public double StreamAppPresentRatio = 1.0; // H-R10: excludes VTS-only periods without a streaming app
         public string GpuAdapterLuid = "";
         public bool IsolationOn;
         public double IsolationActiveRatio;
@@ -500,9 +502,9 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), new UTF8Encoding(false));
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 0.6.2 预览版  ·  60 秒验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6.3 预览版  ·  60 秒验证报告");
             sb.AppendLine("==============================================");
-            sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（期间含混跑）" : "") + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
+            sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（含混跑）" : (summary.HadStreamAppSwitch ? "（期间有程序切换/退出）" : "")) + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
             sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  CPU 覆盖率：{3:F0}%  |  GPU 3D 覆盖率：{4:F0}%",
                 summary.Timestamp, summary.DurationSeconds,
                 summary.CancelledByUser ? "（用户取消）" : (summary.EarlyStopped ? "（未满 60 秒）" : ""),
@@ -558,10 +560,17 @@ namespace MateLite.Core {
             double maxD = Math.Max(a.DurationSeconds, b.DurationSeconds);
             if (minD > 0 && maxD > minD * 1.2) w.Add("有效时长相差超过 20%");
             if (a.HadMixedApps || b.HadMixedApps || a.StreamApp == "伴侣 + OBS" || b.StreamApp == "伴侣 + OBS") w.Add("包含伴侣与 OBS 混跑时段");
+            if (a.HadStreamAppSwitch || b.HadStreamAppSwitch) w.Add("采样期间直播程序发生切换或中途退出");
+            if (a.StreamAppPresentRatio < 0.8 || b.StreamAppPresentRatio < 0.8) w.Add("直播程序在线覆盖率低于 80%");
+            if (!string.IsNullOrEmpty(a.GpuAdapterLuid) && !string.IsNullOrEmpty(b.GpuAdapterLuid) &&
+                !string.Equals(a.GpuAdapterLuid, b.GpuAdapterLuid, StringComparison.OrdinalIgnoreCase)) w.Add("两次记录的主 GPU 适配器不同");
             if (a.CpuCoverage < 0.8 || b.CpuCoverage < 0.8) w.Add("链路 CPU 覆盖率低于 80%");
             if (a.GpuCoverage < 0.8 || b.GpuCoverage < 0.8) w.Add("链路 GPU 3D 覆盖率低于 80%");
             if (a.IsolationOn && a.IsolationActiveRatio < 0.8 || b.IsolationOn && b.IsolationActiveRatio < 0.8) w.Add("已开隔离但实际生效占比不足 80%");
             if (a.RtssResets > 0 || b.RtssResets > 0) w.Add("RTSS 帧缓冲曾重置");
+            if ((a.FrameCount > 0 && a.DurationSeconds > 0 && a.FrameTimeSpanSeconds < a.DurationSeconds * 0.8) ||
+                (b.FrameCount > 0 && b.DurationSeconds > 0 && b.FrameTimeSpanSeconds < b.DurationSeconds * 0.8))
+                w.Add("RTSS 逐帧覆盖时长不足有效时长的 80%");
             return w;
         }
 
