@@ -84,7 +84,7 @@ namespace MateLite.Core {
 
             var isoPairs = new HashSet<Tuple<ushort, int>>();
             if (info.IsHybrid) {
-                byte eClass = classes[0]; // Lowest EfficiencyClass = E-cores
+                byte eClass = classes[0];
                 int eCores = 0;
                 foreach (var c in cores) {
                     if (c.EfficiencyClass == eClass) {
@@ -93,7 +93,7 @@ namespace MateLite.Core {
                         foreach (int lid in c.LogicalIds) isoPairs.Add(Tuple.Create(c.ProcessorGroup, lid));
                     }
                 }
-                info.StrategySummary = string.Format("混合大小核架构（{0}C/{1}T）· 软隔离后台至 {2} 颗效能核（E-Core），减轻大核争抢",
+                info.StrategySummary = string.Format("混合大小核架构（{0}C/{1}T）· 软隔离后台至 {2} 颗效能核（E-Core）",
                     info.PhysicalCores, info.LogicalProcessors, eCores);
             } else {
                 int bgCoreCount = cores.Count >= 12 ? 3 : (cores.Count >= 6 ? 2 : 1);
@@ -102,7 +102,7 @@ namespace MateLite.Core {
                     cores[i].IsIsolated = true;
                     foreach (int lid in cores[i].LogicalIds) isoPairs.Add(Tuple.Create(cores[i].ProcessorGroup, lid));
                 }
-                info.StrategySummary = string.Format("全大核 {0}C/{1}T · 软隔离后台至末 {2} 物理核，减轻前 {3} 核争抢与缓存冲刷",
+                info.StrategySummary = string.Format("全大核 {0}C/{1}T · 软隔离后台至末 {2} 物理核，减少前 {3} 核争抢",
                     info.PhysicalCores, info.LogicalProcessors, cores.Count - startIdx, startIdx);
             }
 
@@ -111,13 +111,27 @@ namespace MateLite.Core {
                 .Distinct().OrderBy(x => x).ToArray();
 
             info.IsolatedCpuSetIds = MapPairsToCpuSetIds(isoPairs);
-            if (info.IsolatedLogicalIds.Length > 0) {
-                info.IsolatedRangeLabel = string.Format("逻辑核 {0}–{1}（共 {2} 线程）",
-                    info.IsolatedLogicalIds.First(), info.IsolatedLogicalIds.Last(), info.IsolatedLogicalIds.Length);
-            } else {
-                info.IsolatedRangeLabel = "未分配";
-            }
+            info.IsolatedRangeLabel = FormatCoreIdRanges(info.IsolatedLogicalIds);
             return info;
+        }
+
+        /// <summary>
+        /// Accurately formats non-contiguous logical core IDs (fixes 低-04).
+        /// </summary>
+        public static string FormatCoreIdRanges(int[] sortedIds) {
+            if (sortedIds == null || sortedIds.Length == 0) return "未分配";
+            var parts = new List<string>();
+            int start = sortedIds[0], prev = sortedIds[0];
+            for (int i = 1; i < sortedIds.Length; i++) {
+                if (sortedIds[i] == prev + 1) {
+                    prev = sortedIds[i];
+                } else {
+                    parts.Add(start == prev ? start.ToString() : start + "–" + prev);
+                    start = prev = sortedIds[i];
+                }
+            }
+            parts.Add(start == prev ? start.ToString() : start + "–" + prev);
+            return string.Format("逻辑核 {0}（共 {1} 线程）", string.Join(", ", parts), sortedIds.Length);
         }
 
         static string ReadBrandName() {
@@ -132,9 +146,6 @@ namespace MateLite.Core {
             return "Unknown CPU";
         }
 
-        /// <summary>
-        /// Preserves real physical-core-to-logical-thread mapping across processor groups (fixes L-03).
-        /// </summary>
         static List<CpuCoreGroup> QueryPhysicalCores() {
             var result = new List<CpuCoreGroup>();
             try {
@@ -157,11 +168,7 @@ namespace MateLite.Core {
                             if (groupCount >= 1) {
                                 var ga = (GROUP_AFFINITY)Marshal.PtrToStructure(new IntPtr(entry.ToInt64() + 32), typeof(GROUP_AFFINITY));
                                 ulong m = ga.Mask.ToUInt64();
-                                var g = new CpuCoreGroup {
-                                    CoreIndex = coreIdx++,
-                                    ProcessorGroup = ga.Group,
-                                    EfficiencyClass = eff
-                                };
+                                var g = new CpuCoreGroup { CoreIndex = coreIdx++, ProcessorGroup = ga.Group, EfficiencyClass = eff };
                                 for (int bit = 0; bit < 64; bit++) {
                                     if ((m & (1UL << bit)) != 0) g.LogicalIds.Add(bit);
                                 }
@@ -170,9 +177,7 @@ namespace MateLite.Core {
                         }
                         offset += size;
                     }
-                } finally {
-                    Marshal.FreeHGlobal(buf);
-                }
+                } finally { Marshal.FreeHGlobal(buf); }
             } catch { }
             return result;
         }
@@ -191,14 +196,10 @@ namespace MateLite.Core {
                         IntPtr ptr = new IntPtr(buf.ToInt64() + offset);
                         var head = (SYSTEM_CPU_SET_INFORMATION_HEAD)Marshal.PtrToStructure(ptr, typeof(SYSTEM_CPU_SET_INFORMATION_HEAD));
                         if (head.Size == 0) break;
-                        if (head.Type == 0 && pairs.Contains(Tuple.Create(head.Group, (int)head.LogicalProcessorIndex))) {
-                            ids.Add(head.Id);
-                        }
+                        if (head.Type == 0 && pairs.Contains(Tuple.Create(head.Group, (int)head.LogicalProcessorIndex))) ids.Add(head.Id);
                         offset += head.Size;
                     }
-                } finally {
-                    Marshal.FreeHGlobal(buf);
-                }
+                } finally { Marshal.FreeHGlobal(buf); }
             } catch { }
             return ids.ToArray();
         }

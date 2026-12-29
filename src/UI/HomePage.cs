@@ -221,8 +221,14 @@ namespace MateLite.UI {
             }
         }
 
+        public void NotifySamplingPaused() {
+            areaChart.PushGap();
+            for (int i = 0; i < sparks.Length; i++) sparks[i].PushGap();
+        }
+
         public void UpdateIsolation(bool running, IsolationStatus st) {
-            coreMapHost.Content = Charts.CoreTopologyGrid(host.Topology, running);
+            bool effectivelyActive = running && st != null && st.Active && st.IsolatedProcesses > 0;
+            coreMapHost.Content = Charts.CoreTopologyGrid(host.Topology, effectivelyActive);
             if (!running) {
                 isolateBtn.Content = "开启实时核心隔离";
                 isolateBtn.Background = Theme.Grad("#38BDF8", "#60A5FA", 15);
@@ -269,12 +275,15 @@ namespace MateLite.UI {
             areaChart.Push(snap.TimestampUtc, snap.StreamPipelineCpu, snap.StreamPipelineGpu3D);
 
             breakdownRows.Children.Clear();
-            ComponentMetrics topHog = null;
-            double topScore = 0;
+            ComponentMetrics topCpu = null, top3D = null;
+            double maxCpu = 0, max3D = 0;
 
             foreach (var c in snap.Components) {
-                double score = Math.Max(0, c.CpuPercent) + Math.Max(0, c.Gpu3DPercent);
-                if (c.Key != "game" && c.Key != "obs" && score > topScore) { topScore = score; topHog = c; }
+                // 低-03: Include OBS in streaming component ranking; separate CPU vs 3D leaders (no "耗电" claim)
+                if (c.Key != "game") {
+                    if (!c.CpuSampleFailed && c.CpuPercent > maxCpu) { maxCpu = c.CpuPercent; topCpu = c; }
+                    if (!c.GpuSampleFailed && c.Gpu3DPercent > max3D) { max3D = c.Gpu3DPercent; top3D = c; }
+                }
 
                 var g = new Grid { Margin = new Thickness(0, 4, 0, 4) };
                 double[] ws = { 2.0, 1.0, 1.8, 1.8, 0.9, 1.0 };
@@ -318,12 +327,14 @@ namespace MateLite.UI {
                 });
             }
 
-            if (topHog != null && topScore >= 1.0) {
-                bottleneckHint.Text = string.Format("当前头号直播耗电来源：{0}（CPU {1} · GPU 3D {2}）— 建议进入「核心优化配置」进行针对性减负。",
-                    topHog.Name, BenchStorage.Fmt(topHog.CpuPercent, "%"), BenchStorage.Fmt(topHog.Gpu3DPercent, "%"));
+            if ((topCpu != null && maxCpu >= 0.5) || (top3D != null && max3D >= 0.5)) {
+                var hints = new List<string>();
+                if (topCpu != null && maxCpu >= 0.5) hints.Add(string.Format("CPU 最高：{0} ({1})", topCpu.Name, BenchStorage.Fmt(topCpu.CpuPercent, "%")));
+                if (top3D != null && max3D >= 0.5) hints.Add(string.Format("GPU 3D 最高：{0} ({1})", top3D.Name, BenchStorage.Fmt(top3D.Gpu3DPercent, "%")));
+                bottleneckHint.Text = "当前直播组件主要负载来源 — " + string.Join("  ·  ", hints);
                 bottleneckHint.Foreground = Theme.Brush(Theme.Amber);
             } else {
-                bottleneckHint.Text = "当前未检测到高负载直播组件；开启抖音直播伴侣或 VTube Studio 后将自动绘制曲线并标记瓶颈。";
+                bottleneckHint.Text = "当前未检测到高负载直播组件；开启抖音直播伴侣、OBS 或 VTube Studio 后将自动绘制曲线。";
                 bottleneckHint.Foreground = Theme.Brush(Theme.Muted);
             }
         }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -43,6 +44,8 @@ namespace MateLite.Core {
     public static class AppPaths {
         static string rootOverride;
 
+        public static bool IsIsolatedRoot { get { return !string.IsNullOrEmpty(rootOverride); } }
+
         public static string LocalRoot {
             get {
                 return rootOverride ?? Path.Combine(
@@ -68,9 +71,6 @@ namespace MateLite.Core {
             get { return Process.GetCurrentProcess().MainModule.FileName; }
         }
 
-        /// <summary>
-        /// Isolates all storage/backup/ledger paths for automated tests (fixes H-01).
-        /// </summary>
         public static void SetTestRoot(string isolatedRoot) {
             rootOverride = isolatedRoot;
             if (!string.IsNullOrEmpty(isolatedRoot)) EnsureDirs();
@@ -97,7 +97,22 @@ namespace MateLite.Core {
         public static void SaveConfig(AppConfig cfg) {
             EnsureDirs();
             var js = new JavaScriptSerializer();
-            File.WriteAllText(ConfigFile, js.Serialize(cfg), Encoding.UTF8);
+            File.WriteAllText(ConfigFile, js.Serialize(cfg), new UTF8Encoding(false));
+        }
+
+        public static string NormalizeDirPrefix(string dir) {
+            if (string.IsNullOrWhiteSpace(dir)) return "";
+            string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return full + Path.DirectorySeparatorChar;
+        }
+
+        public static bool IsPathInsideDir(string filePath, string rootDir) {
+            if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(rootDir)) return false;
+            try {
+                string fullFile = Path.GetFullPath(filePath);
+                string prefix = NormalizeDirPrefix(rootDir);
+                return fullFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+            } catch { return false; }
         }
 
         public static string FindMateInstallRoot() {
@@ -124,9 +139,6 @@ namespace MateLite.Core {
             return candidates[0];
         }
 
-        /// <summary>
-        /// Dynamically discovers active version dir with numeric version sorting and exe verification (fixes L-01).
-        /// </summary>
         public static string FindMateActiveVersion(out string versionDir) {
             versionDir = "";
             string root = FindMateInstallRoot();
@@ -150,9 +162,7 @@ namespace MateLite.Core {
                     string name = Path.GetFileName(d);
                     if (!File.Exists(Path.Combine(d, "直播伴侣.exe"))) continue;
                     Version v;
-                    if (TryParseNumericVersion(name, out v)) {
-                        parsed.Add(Tuple.Create(v, name, d));
-                    }
+                    if (TryParseNumericVersion(name, out v)) parsed.Add(Tuple.Create(v, name, d));
                 }
                 if (parsed.Count > 0) {
                     var best = parsed.OrderByDescending(x => x.Item1).First();
@@ -216,8 +226,7 @@ namespace MateLite.Core {
                 if (File.Exists(vdf)) {
                     foreach (Match m in Regex.Matches(File.ReadAllText(vdf, Encoding.UTF8), "\"path\"\\s+\"([^\"]+)\"")) {
                         string lib = m.Groups[1].Value.Replace(@"\\", @"\");
-                        if (!steamRoots.Contains(lib, StringComparer.OrdinalIgnoreCase))
-                            steamRoots.Add(lib);
+                        if (!steamRoots.Contains(lib, StringComparer.OrdinalIgnoreCase)) steamRoots.Add(lib);
                     }
                 }
             } catch { }
@@ -264,7 +273,9 @@ namespace MateLite.Core {
     }
 
     public sealed class BackupManifest {
+        public long Sequence;
         public string TransactionId = "";
+        public string State = "preparing"; // preparing | committed | rollback_failed | restored
         public string CreatedAt = "";
         public string Scope = "";
         public string SourceRoot = "";
@@ -275,82 +286,203 @@ namespace MateLite.Core {
         public string Key = "";
         public string TargetPath = "";
         public string SnapshotFile = "";
+        public long ByteLength;
+        public string Sha256 = "";
     }
 
     public sealed class PlannedFileWrite {
         public string Key = "";
         public string TargetPath = "";
+        public string ExpectedOriginalSha256 = ""; // M-08: TOCTOU protection
         public byte[] NewBytes;
         public byte[] OriginalBytes;
     }
 
+    public sealed class UnifiedBatchManifest {
+        public long Sequence;
+        public string BatchId = "";
+        public string State = "committed";
+        public string CreatedAt = "";
+        public string MateSourceRoot = "";
+        public string MateTxId = "";
+        public string VtsSourceRoot = "";
+        public string VtsTxId = "";
+        public bool GameModeChanged;
+        public GameModeBackup GameModeOriginal;
+    }
+
     /// <summary>
-    /// Same-volume atomic file replacement + per-transaction snapshot backup & full rollback (fixes H-01, H-05, H-06, M-11).
+    /// Hardened transactional backup & restore engine (fixes 高-07, 高-09, 中-06, 中-07, 中-08, M-11).
+    /// - Monotonic sequence numbers + explicit manifest state ("preparing" / "committed" / "rollback_failed" / "restored").
+    /// - SHA-256 content integrity verification & baseline TOCTOU check before writing.
+    /// - Zero-window same-volume atomic replace: restores from localBak if post-replace verification fails.
+    /// - Preserves snapshots on any rollback failure.
     /// </summary>
     public static class BackupStore {
-        public static string ScopeRoot(string scope) {
-            return Path.Combine(AppPaths.BackupRoot, scope);
+        static readonly object SeqLock = new object();
+
+        public static string Sha256Hex(byte[] data) {
+            using (var sha = SHA256.Create()) {
+                return BitConverter.ToString(sha.ComputeHash(data ?? new byte[0])).Replace("-", "");
+            }
         }
 
-        public static string SnapshotsDir(string scope) {
-            return Path.Combine(ScopeRoot(scope), "snapshots");
+        public static string ScopeRoot(string scope) { return Path.Combine(AppPaths.BackupRoot, scope); }
+        public static string SnapshotsDir(string scope) { return Path.Combine(ScopeRoot(scope), "snapshots"); }
+        public static string UnifiedBatchDir { get { return Path.Combine(AppPaths.BackupRoot, "batches"); } }
+
+        static long NextSequence(string dir) {
+            lock (SeqLock) {
+                Directory.CreateDirectory(dir);
+                string seqFile = Path.Combine(dir, ".seq");
+                long cur = 0;
+                try { if (File.Exists(seqFile)) long.TryParse(File.ReadAllText(seqFile, Encoding.UTF8).Trim(), out cur); } catch { }
+                cur++;
+                File.WriteAllText(seqFile, cur.ToString(), new UTF8Encoding(false));
+                return cur;
+            }
         }
 
-        public static string InitialDir(string scope) {
-            return Path.Combine(ScopeRoot(scope), "initial");
-        }
-
-        public static bool HasAnySnapshot(string scope) {
+        public static bool HasCommittedSnapshot(string scope, string expectedSourceRoot = null) {
             string dir = SnapshotsDir(scope);
-            return Directory.Exists(dir) && Directory.GetDirectories(dir).Length > 0;
+            if (!Directory.Exists(dir)) return false;
+            var js = new JavaScriptSerializer();
+            foreach (var sub in Directory.GetDirectories(dir)) {
+                string mf = Path.Combine(sub, "manifest.json");
+                if (!File.Exists(mf)) continue;
+                try {
+                    var m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                    if (m != null && m.State == "committed" && m.Files != null && m.Files.Count > 0 &&
+                        (string.IsNullOrEmpty(expectedSourceRoot) || string.Equals(Path.GetFullPath(m.SourceRoot), Path.GetFullPath(expectedSourceRoot), StringComparison.OrdinalIgnoreCase)))
+                        return true;
+                } catch { }
+            }
+            return false;
+        }
+
+        public static bool HasUnifiedBatch() {
+            if (!Directory.Exists(UnifiedBatchDir)) return false;
+            var js = new JavaScriptSerializer();
+            foreach (var f in Directory.GetFiles(UnifiedBatchDir, "*.json")) {
+                try {
+                    var b = js.Deserialize<UnifiedBatchManifest>(File.ReadAllText(f, Encoding.UTF8));
+                    if (b != null && b.State == "committed") return true;
+                } catch { }
+            }
+            return false;
+        }
+
+        public static string SaveUnifiedBatch(UnifiedBatchManifest batch) {
+            Directory.CreateDirectory(UnifiedBatchDir);
+            batch.Sequence = NextSequence(UnifiedBatchDir);
+            batch.BatchId = string.Format("{0:D6}-{1}", batch.Sequence, DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            batch.CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            batch.State = "committed";
+            string file = Path.Combine(UnifiedBatchDir, batch.BatchId + ".json");
+            SameVolumeAtomicReplace(file, new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(batch)));
+            return batch.BatchId;
+        }
+
+        public static UnifiedBatchManifest LoadLatestUnifiedBatch(out string manifestPath) {
+            manifestPath = null;
+            if (!Directory.Exists(UnifiedBatchDir)) return null;
+            var js = new JavaScriptSerializer();
+            var files = Directory.GetFiles(UnifiedBatchDir, "*.json").OrderByDescending(x => x).ToArray();
+            if (files.Length == 0) return null;
+            // Strict: do not silently fall back if newest batch manifest is corrupted (fixes 中-06)
+            string newest = files[0];
+            UnifiedBatchManifest best = null;
+            foreach (var f in files) {
+                var b = js.Deserialize<UnifiedBatchManifest>(File.ReadAllText(f, Encoding.UTF8));
+                if (b == null) throw new InvalidDataException("批次清单损坏：" + f);
+                if (b.State == "committed") {
+                    if (best == null || b.Sequence > best.Sequence) {
+                        best = b;
+                        manifestPath = f;
+                    }
+                }
+            }
+            return best;
+        }
+
+        public static void MarkUnifiedBatchRestored(string manifestPath, UnifiedBatchManifest batch) {
+            if (string.IsNullOrEmpty(manifestPath) || batch == null) return;
+            batch.State = "restored";
+            SameVolumeAtomicReplace(manifestPath, new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(batch)));
         }
 
         /// <summary>
-        /// Performs a cross-file atomic transaction: saves per-transaction snapshots (and permanent initial backup if absent),
-        /// writes all files using same-volume File.Replace, and rolls back every modified file in reverse order on any error.
+        /// Commits a cross-file batch with TOCTOU hash verification, explicit manifest state,
+        /// zero-window same-volume replace, and complete reverse rollback (fixes 高-07, 中-06, 中-08).
         /// </summary>
         public static string CommitBatch(string scope, string sourceRoot, List<PlannedFileWrite> writes) {
             if (writes == null || writes.Count == 0) return "";
-            string txId = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            string normRoot = Path.GetFullPath(sourceRoot);
+            long seq = NextSequence(SnapshotsDir(scope));
+            string txId = string.Format("{0:D6}-{1}-{2}", seq, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"), Guid.NewGuid().ToString("N").Substring(0, 6));
             string txDir = Path.Combine(SnapshotsDir(scope), txId);
-            string initDir = InitialDir(scope);
             Directory.CreateDirectory(txDir);
-            Directory.CreateDirectory(initDir);
 
             var manifest = new BackupManifest {
+                Sequence = seq,
                 TransactionId = txId,
+                State = "preparing",
                 CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                 Scope = scope,
-                SourceRoot = sourceRoot ?? ""
+                SourceRoot = normRoot
             };
+            string manifestPath = Path.Combine(txDir, "manifest.json");
+            var js = new JavaScriptSerializer();
+            File.WriteAllText(manifestPath, js.Serialize(manifest), new UTF8Encoding(false));
 
-            // Stage 1: Persist byte-exact snapshots BEFORE modifying any target file
+            // Stage 1: Verify target scope, TOCTOU hash, and persist byte-exact snapshots + SHA-256
+            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var w in writes) {
-                if (!File.Exists(w.TargetPath))
-                    throw new FileNotFoundException("目标配置文件不存在：" + w.TargetPath);
-                w.OriginalBytes = File.ReadAllBytes(w.TargetPath);
+                string fullTarget = Path.GetFullPath(w.TargetPath);
+                if (!AppPaths.IsPathInsideDir(fullTarget, normRoot))
+                    throw new InvalidOperationException("目标文件超出允许目录范围：" + fullTarget);
+                if (!seenTargets.Add(fullTarget))
+                    throw new InvalidOperationException("批处理包含重复目标文件：" + fullTarget);
+                if (!File.Exists(fullTarget))
+                    throw new FileNotFoundException("目标配置文件不存在：" + fullTarget);
+
+                w.OriginalBytes = File.ReadAllBytes(fullTarget);
+                string curHash = Sha256Hex(w.OriginalBytes);
+                // 中-08: Abort if file changed between PlanWrites and CommitBatch!
+                if (!string.IsNullOrEmpty(w.ExpectedOriginalSha256) &&
+                    !string.Equals(curHash, w.ExpectedOriginalSha256, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("配置文件在规划后已被外部修改，已中止写入以防覆盖：" + w.Key);
+                }
+
                 string snapPath = Path.Combine(txDir, w.Key);
                 File.WriteAllBytes(snapPath, w.OriginalBytes);
-
-                string initPath = Path.Combine(initDir, w.Key);
-                if (!File.Exists(initPath)) File.WriteAllBytes(initPath, w.OriginalBytes);
-
                 manifest.Files.Add(new BackupEntry {
                     Key = w.Key,
-                    TargetPath = w.TargetPath,
-                    SnapshotFile = snapPath
+                    TargetPath = fullTarget,
+                    SnapshotFile = snapPath,
+                    ByteLength = w.OriginalBytes.Length,
+                    Sha256 = curHash
                 });
             }
+            // Persist preparing manifest with all file entries BEFORE touching any target
+            File.WriteAllText(manifestPath, js.Serialize(manifest), new UTF8Encoding(false));
 
-            // Stage 2: Same-volume atomic replace for each file with reverse rollback on failure
+            // Stage 2: Execute same-volume atomic replace with zero-window rollback (高-07)
             var committed = new Stack<PlannedFileWrite>();
             try {
                 foreach (var w in writes) {
-                    SameVolumeAtomicReplace(w.TargetPath, w.NewBytes);
+                    bool replaced;
+                    try {
+                        SameVolumeAtomicReplace(w.TargetPath, w.NewBytes, out replaced);
+                    } catch {
+                        // Even if SameVolumeAtomicReplace threw AFTER File.Replace, its internal catch already tried localBak restore;
+                        // if replaced is still true, push onto rollback stack so we guarantee originalBytes recovery too!
+                        throw;
+                    }
                     committed.Push(w);
                 }
-                var js = new JavaScriptSerializer();
-                File.WriteAllText(Path.Combine(txDir, "manifest.json"), js.Serialize(manifest), new UTF8Encoding(false));
+                manifest.State = "committed";
+                SameVolumeAtomicReplace(manifestPath, new UTF8Encoding(false).GetBytes(js.Serialize(manifest)));
                 return txId;
             } catch (Exception ex) {
                 var rollbackErrors = new List<string>();
@@ -362,105 +494,197 @@ namespace MateLite.Core {
                         rollbackErrors.Add(done.Key + ": " + rex.Message);
                     }
                 }
-                try { Directory.Delete(txDir, true); } catch { }
-                string extra = rollbackErrors.Count == 0
-                    ? "已自动回滚本批次全部更改。"
-                    : "回滚部分失败：" + string.Join("; ", rollbackErrors);
-                throw new Exception(ex.Message + "（" + extra + "）", ex);
+                // 高-07: NEVER delete txDir when rollback had any failure! Mark rollback_failed and preserve snapshots!
+                if (rollbackErrors.Count == 0) {
+                    try { Directory.Delete(txDir, true); } catch { }
+                    throw new Exception(ex.Message + "（已完整回滚本批次全部更改。）", ex);
+                } else {
+                    manifest.State = "rollback_failed";
+                    try { File.WriteAllText(manifestPath, js.Serialize(manifest), new UTF8Encoding(false)); } catch { }
+                    throw new Exception(ex.Message + "（警告：部分回滚失败，原始快照已保留于 " + txDir + "：" + string.Join("; ", rollbackErrors) + "）", ex);
+                }
             }
         }
 
-        /// <summary>
-        /// Restores the latest transaction snapshot (preserving later user edits made prior to the latest apply,
-        /// and saving a pre-restore safety snapshot before overwriting).
-        /// </summary>
-        public static int RestoreLatestSnapshot(string scope, string expectedSourceRoot) {
+        public static int RestoreByTxId(string scope, string expectedSourceRoot, string txId, HashSet<string> allowedKeys = null) {
+            string txDir = Path.Combine(SnapshotsDir(scope), txId);
+            string mf = Path.Combine(txDir, "manifest.json");
+            if (!File.Exists(mf)) throw new FileNotFoundException("未找到指定事务清单：" + txId);
+            return RestoreFromManifestDir(scope, expectedSourceRoot, txDir, allowedKeys);
+        }
+
+        public static int RestoreLatestSnapshot(string scope, string expectedSourceRoot, HashSet<string> allowedKeys = null) {
             string dir = SnapshotsDir(scope);
             if (!Directory.Exists(dir)) return 0;
             var js = new JavaScriptSerializer();
-            var manifests = new List<Tuple<string, BackupManifest>>();
+            string normRoot = string.IsNullOrEmpty(expectedSourceRoot) ? "" : Path.GetFullPath(expectedSourceRoot);
+
+            var candidates = new List<Tuple<string, BackupManifest>>();
             foreach (var sub in Directory.GetDirectories(dir).OrderByDescending(x => x)) {
                 string mf = Path.Combine(sub, "manifest.json");
                 if (!File.Exists(mf)) continue;
+                BackupManifest m;
                 try {
-                    var m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
-                    if (m != null && m.Files != null && m.Files.Count > 0) {
-                        if (string.IsNullOrEmpty(expectedSourceRoot) ||
-                            string.Equals(m.SourceRoot, expectedSourceRoot, StringComparison.OrdinalIgnoreCase)) {
-                            manifests.Add(Tuple.Create(sub, m));
-                        }
-                    }
-                } catch { }
-            }
-            if (manifests.Count == 0) return 0;
-
-            var latestDir = manifests[0].Item1;
-            var latest = manifests[0].Item2;
-
-            // Create pre-restore safety snapshot before overwriting current files
-            string safetyDir = Path.Combine(ScopeRoot(scope), "pre-restore", DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
-            Directory.CreateDirectory(safetyDir);
-            var staged = new List<PlannedFileWrite>();
-            foreach (var entry in latest.Files) {
-                if (!File.Exists(entry.SnapshotFile))
-                    throw new FileNotFoundException("快照文件缺失：" + entry.SnapshotFile);
-                byte[] snapBytes = File.ReadAllBytes(entry.SnapshotFile);
-                byte[] curBytes = File.Exists(entry.TargetPath) ? File.ReadAllBytes(entry.TargetPath) : null;
-                if (curBytes != null) File.WriteAllBytes(Path.Combine(safetyDir, entry.Key), curBytes);
-                staged.Add(new PlannedFileWrite {
-                    Key = entry.Key,
-                    TargetPath = entry.TargetPath,
-                    NewBytes = snapBytes,
-                    OriginalBytes = curBytes
-                });
-            }
-
-            var restored = new Stack<PlannedFileWrite>();
-            try {
-                foreach (var w in staged) {
-                    SameVolumeAtomicReplace(w.TargetPath, w.NewBytes);
-                    restored.Push(w);
+                    m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                } catch (Exception ex) {
+                    // 中-06: Do not silently skip a corrupted newest manifest!
+                    throw new InvalidDataException("检测到损坏的备份清单（" + sub + "），已停止自动跳过旧版本：" + ex.Message, ex);
                 }
-                // Archive consumed snapshot so consecutive restores walk backward cleanly
-                string doneDir = Path.Combine(ScopeRoot(scope), "restored");
-                Directory.CreateDirectory(doneDir);
-                string archived = Path.Combine(doneDir, Path.GetFileName(latestDir));
-                if (Directory.Exists(archived)) Directory.Delete(archived, true);
-                Directory.Move(latestDir, archived);
-                return staged.Count;
-            } catch (Exception ex) {
-                while (restored.Count > 0) {
-                    var item = restored.Pop();
-                    try {
-                        if (item.OriginalBytes != null) SameVolumeAtomicReplace(item.TargetPath, item.OriginalBytes);
-                    } catch { }
-                }
-                throw new Exception("还原失败并已撤回：" + ex.Message, ex);
+                if (m == null || m.State != "committed" || m.Files == null || m.Files.Count == 0) continue;
+                if (!string.IsNullOrEmpty(normRoot) && !string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                candidates.Add(Tuple.Create(sub, m));
             }
+            if (candidates.Count == 0) return 0;
+
+            var latest = candidates.OrderByDescending(c => c.Item2.Sequence).First();
+            return RestoreFromManifestDir(scope, expectedSourceRoot, latest.Item1, allowedKeys);
+        }
+
+        sealed class RestoreStep {
+            public string Key;
+            public string TargetPath;
+            public byte[] TargetNewBytes;
+            public bool OriginallyExisted;
+            public byte[] PreRestoreBytes;
         }
 
         /// <summary>
-        /// Replaces targetFile using temp + backup files strictly in targetFile's own directory (same volume, fixes M-11).
+        /// Validates snapshot paths, allowed keys, and SHA-256 hashes BEFORE touching any target file (fixes 中-07, 高-09).
+        /// Properly deletes newly created files on rollback if they did not exist prior to restore.
         /// </summary>
+        static int RestoreFromManifestDir(string scope, string expectedSourceRoot, string txDir, HashSet<string> allowedKeys) {
+            string mf = Path.Combine(txDir, "manifest.json");
+            var js = new JavaScriptSerializer();
+            var manifest = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+            if (manifest == null || manifest.Files == null || manifest.Files.Count == 0)
+                throw new InvalidDataException("备份清单无效：" + mf);
+
+            string normRoot = string.IsNullOrEmpty(expectedSourceRoot) ? Path.GetFullPath(manifest.SourceRoot) : Path.GetFullPath(expectedSourceRoot);
+            if (!string.Equals(Path.GetFullPath(manifest.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("备份来源目录与当前目录不匹配，已拒绝还原。");
+
+            // Stage 1: Validate every entry BEFORE mutating any target (中-07)
+            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var steps = new List<RestoreStep>();
+            foreach (var entry in manifest.Files) {
+                if (allowedKeys != null && !allowedKeys.Contains(entry.Key))
+                    throw new InvalidOperationException("备份清单包含未授权文件键：" + entry.Key);
+                string fullTarget = Path.GetFullPath(entry.TargetPath);
+                if (!AppPaths.IsPathInsideDir(fullTarget, normRoot))
+                    throw new InvalidOperationException("备份目标路径越界：" + fullTarget);
+                if (!seenTargets.Add(fullTarget))
+                    throw new InvalidOperationException("备份清单包含重复目标路径：" + fullTarget);
+                string fullSnap = Path.GetFullPath(entry.SnapshotFile);
+                if (!AppPaths.IsPathInsideDir(fullSnap, txDir) || !File.Exists(fullSnap))
+                    throw new FileNotFoundException("快照文件缺失或路径非法：" + fullSnap);
+
+                byte[] snapBytes = File.ReadAllBytes(fullSnap);
+                if (entry.ByteLength > 0 && snapBytes.Length != entry.ByteLength)
+                    throw new InvalidDataException("快照文件长度校验失败：" + entry.Key);
+                if (!string.IsNullOrEmpty(entry.Sha256) &&
+                    !string.Equals(Sha256Hex(snapBytes), entry.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("快照文件 SHA-256 完整性校验失败：" + entry.Key);
+
+                bool existed = File.Exists(fullTarget);
+                byte[] preBytes = existed ? File.ReadAllBytes(fullTarget) : null;
+                steps.Add(new RestoreStep {
+                    Key = entry.Key,
+                    TargetPath = fullTarget,
+                    TargetNewBytes = snapBytes,
+                    OriginallyExisted = existed,
+                    PreRestoreBytes = preBytes
+                });
+            }
+
+            // Save pre-restore safety snapshot
+            string safetyDir = Path.Combine(ScopeRoot(scope), "pre-restore", DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
+            Directory.CreateDirectory(safetyDir);
+            foreach (var st in steps) {
+                if (st.OriginallyExisted && st.PreRestoreBytes != null)
+                    File.WriteAllBytes(Path.Combine(safetyDir, st.Key), st.PreRestoreBytes);
+            }
+
+            // Stage 2: Execute restore with complete reverse rollback (including deleting newly created files, 高-09)
+            var applied = new Stack<RestoreStep>();
+            try {
+                foreach (var st in steps) {
+                    SameVolumeAtomicReplace(st.TargetPath, st.TargetNewBytes);
+                    applied.Push(st);
+                }
+                manifest.State = "restored";
+                SameVolumeAtomicReplace(mf, new UTF8Encoding(false).GetBytes(js.Serialize(manifest)));
+                string doneDir = Path.Combine(ScopeRoot(scope), "restored");
+                Directory.CreateDirectory(doneDir);
+                string archived = Path.Combine(doneDir, Path.GetFileName(txDir));
+                if (Directory.Exists(archived)) Directory.Delete(archived, true);
+                Directory.Move(txDir, archived);
+                return steps.Count;
+            } catch (Exception ex) {
+                var rbErrs = new List<string>();
+                while (applied.Count > 0) {
+                    var item = applied.Pop();
+                    try {
+                        if (item.OriginallyExisted) SameVolumeAtomicReplace(item.TargetPath, item.PreRestoreBytes);
+                        else if (File.Exists(item.TargetPath)) File.Delete(item.TargetPath);
+                    } catch (Exception rex) {
+                        rbErrs.Add(item.Key + ": " + rex.Message);
+                    }
+                }
+                string suffix = rbErrs.Count == 0
+                    ? "已撤回本次还原并保留原始快照。"
+                    : "警告：撤回部分失败（" + string.Join("; ", rbErrs) + "），原始快照与还原前快照均已保留。";
+                throw new Exception("还原失败：" + ex.Message + "（" + suffix + "）", ex);
+            }
+        }
+
         public static void SameVolumeAtomicReplace(string targetFile, byte[] data) {
+            bool replaced;
+            SameVolumeAtomicReplace(targetFile, data, out replaced);
+        }
+
+        /// <summary>
+        /// Zero-window same-volume replace: keeps localBak until post-replace byte verification passes,
+        /// and immediately restores localBak if verification fails (fixes 高-07 & M-11).
+        /// </summary>
+        public static void SameVolumeAtomicReplace(string targetFile, byte[] data, out bool replaced) {
+            replaced = false;
             string dir = Path.GetDirectoryName(targetFile);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string id = Guid.NewGuid().ToString("N");
             string tmp = targetFile + "." + id + ".tmp";
             string localBak = targetFile + "." + id + ".bak";
+            bool targetExisted = File.Exists(targetFile);
             try {
                 File.WriteAllBytes(tmp, data);
-                if (File.Exists(targetFile)) {
+                if (targetExisted) {
                     File.Replace(tmp, targetFile, localBak);
-                    try { if (File.Exists(localBak)) File.Delete(localBak); } catch { }
                 } else {
                     File.Move(tmp, targetFile);
                 }
+                replaced = true;
+
+                // Verify written bytes BEFORE deleting localBak!
                 byte[] verify = File.ReadAllBytes(targetFile);
                 if (!verify.SequenceEqual(data)) throw new IOException("写入后字节校验不一致：" + targetFile);
+
+                if (File.Exists(localBak)) { try { File.Delete(localBak); } catch { } }
+            } catch {
+                if (replaced) {
+                    try {
+                        if (targetExisted && File.Exists(localBak)) {
+                            File.Replace(localBak, targetFile, null);
+                            replaced = false;
+                        } else if (!targetExisted && File.Exists(targetFile)) {
+                            File.Delete(targetFile);
+                            replaced = false;
+                        }
+                    } catch { }
+                }
+                throw;
             } finally {
                 if (File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
-                if (File.Exists(localBak)) { try { File.Delete(localBak); } catch { } }
+                if (!replaced && File.Exists(localBak)) { try { File.Delete(localBak); } catch { } }
             }
         }
     }

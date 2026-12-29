@@ -65,9 +65,6 @@ namespace MateLite.Core {
             }
         }
 
-        /// <summary>
-        /// Saves original GameMode registry existence + values before changing, enabling exact restoration (fixes H-06).
-        /// </summary>
         public static GameModeBackup CaptureGameModeState() {
             var b = new GameModeBackup();
             using (var key = Registry.CurrentUser.OpenSubKey(GameBarKey)) {
@@ -81,36 +78,64 @@ namespace MateLite.Core {
             return b;
         }
 
-        public static void SetGameMode(bool enabled, bool recordBackup = true) {
-            if (recordBackup && !File.Exists(GameModeBackupFile)) {
+        /// <summary>
+        /// Writes both GameMode values atomically with immediate rollback of the first value if the second fails (fixes 高-08).
+        /// </summary>
+        public static GameModeBackup SetGameMode(bool enabled, bool recordStandaloneBackup = true) {
+            var original = CaptureGameModeState();
+            if (recordStandaloneBackup && !File.Exists(GameModeBackupFile)) {
                 Directory.CreateDirectory(Path.GetDirectoryName(GameModeBackupFile));
-                var snap = CaptureGameModeState();
-                File.WriteAllText(GameModeBackupFile, new JavaScriptSerializer().Serialize(snap), new UTF8Encoding(false));
+                BackupStore.SameVolumeAtomicReplace(GameModeBackupFile,
+                    new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(original)));
             }
-            using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
-                if (key == null) throw new Exception("无法访问 GameBar 注册表项。");
-                key.SetValue("AutoGameModeEnabled", enabled ? 1 : 0, RegistryValueKind.DWord);
-                key.SetValue("AllowAutoGameMode", enabled ? 1 : 0, RegistryValueKind.DWord);
+
+            int target = enabled ? 1 : 0;
+            bool firstWritten = false;
+            try {
+                using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
+                    if (key == null) throw new Exception("无法访问 GameBar 注册表项。");
+                    key.SetValue("AutoGameModeEnabled", target, RegistryValueKind.DWord);
+                    firstWritten = true;
+                    key.SetValue("AllowAutoGameMode", target, RegistryValueKind.DWord);
+                }
+                // Verify both values read back as expected
+                var after = CaptureGameModeState();
+                if (!after.AutoExisted || after.AutoValue != target || !after.AllowExisted || after.AllowValue != target)
+                    throw new IOException("游戏模式注册表回读验证不一致。");
+                return original;
+            } catch (Exception ex) {
+                if (firstWritten) {
+                    try { ApplyGameModeStateVerified(original); }
+                    catch (Exception rex) {
+                        throw new Exception("写入游戏模式失败且自动回滚失败：" + ex.Message + " / " + rex.Message, ex);
+                    }
+                }
+                throw;
             }
         }
 
-        public static void ApplyGameModeState(GameModeBackup snap) {
+        public static void ApplyGameModeStateVerified(GameModeBackup snap) {
             if (snap == null) return;
             using (var key = Registry.CurrentUser.CreateSubKey(GameBarKey)) {
-                if (key == null) return;
+                if (key == null) throw new Exception("无法打开 GameBar 注册表项进行还原。");
                 if (snap.AutoExisted) key.SetValue("AutoGameModeEnabled", snap.AutoValue, RegistryValueKind.DWord);
                 else key.DeleteValue("AutoGameModeEnabled", false);
 
                 if (snap.AllowExisted) key.SetValue("AllowAutoGameMode", snap.AllowValue, RegistryValueKind.DWord);
                 else key.DeleteValue("AllowAutoGameMode", false);
             }
+            var verify = CaptureGameModeState();
+            if (verify.AutoExisted != snap.AutoExisted || (snap.AutoExisted && verify.AutoValue != snap.AutoValue) ||
+                verify.AllowExisted != snap.AllowExisted || (snap.AllowExisted && verify.AllowValue != snap.AllowValue)) {
+                throw new IOException("游戏模式注册表还原后回读验证失败。");
+            }
         }
 
         public static bool RestoreGameModeBackup() {
             if (!File.Exists(GameModeBackupFile)) return false;
             var snap = new JavaScriptSerializer().Deserialize<GameModeBackup>(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
-            ApplyGameModeState(snap);
-            try { File.Delete(GameModeBackupFile); } catch { }
+            ApplyGameModeStateVerified(snap);
+            File.Delete(GameModeBackupFile);
             return true;
         }
 
@@ -140,9 +165,6 @@ namespace MateLite.Core {
             return "未知（未在注册表显式配置）";
         }
 
-        /// <summary>
-        /// Distinguishes query failure from Disabled (fixes L-06).
-        /// </summary>
         static string ReadGameDvrState() {
             try {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\GameDVR")) {
@@ -151,9 +173,7 @@ namespace MateLite.Core {
                     if (v == null) return "未配置（系统默认）";
                     return Convert.ToInt32(v) == 0 ? "已关闭" : "已开启";
                 }
-            } catch {
-                return "查询失败";
-            }
+            } catch { return "查询失败"; }
         }
 
         static string ReadPowerPlan() {
@@ -172,14 +192,10 @@ namespace MateLite.Core {
             return "未知";
         }
 
-        /// <summary>
-        /// Resolves active OBS profile from global.ini and reports "未知" for missing fields (fixes L-06).
-        /// </summary>
         static string ReadObsBaseline() {
             try {
                 string profRoot = Path.Combine(AppPaths.ObsAppData, @"basic\profiles");
                 if (!Directory.Exists(profRoot)) return "未检测到 OBS 配置";
-
                 string activeDir = null;
                 string globalIni = Path.Combine(AppPaths.ObsAppData, "global.ini");
                 if (File.Exists(globalIni)) {
@@ -196,27 +212,19 @@ namespace MateLite.Core {
                         .FirstOrDefault();
                 }
                 if (activeDir == null) return "未检测到 OBS 配置文件";
-
                 string ini = Path.Combine(activeDir, "basic.ini");
                 if (!File.Exists(ini)) return "未检测到 OBS basic.ini";
                 string raw = File.ReadAllText(ini, Encoding.UTF8);
                 string profName = Path.GetFileName(activeDir);
-                string cx = MatchIni(raw, "OutputCX");
-                string cy = MatchIni(raw, "OutputCY");
-                string fps = MatchIni(raw, "FPSCommon");
-                string bitrate = MatchIni(raw, "VBitrate");
-                string preset = MatchIni(raw, "NVENCPreset2");
-
+                string cx = MatchIni(raw, "OutputCX"), cy = MatchIni(raw, "OutputCY");
+                string fps = MatchIni(raw, "FPSCommon"), bitrate = MatchIni(raw, "VBitrate"), preset = MatchIni(raw, "NVENCPreset2");
                 string res = (!string.IsNullOrEmpty(cx) && !string.IsNullOrEmpty(cy)) ? (cx + "×" + cy) : "未知";
                 return string.Format("OBS 活动配置[{0}]：{1} · {2} · {3} · NVENC {4}",
-                    profName,
-                    res,
+                    profName, res,
                     string.IsNullOrEmpty(fps) ? "帧率未知" : fps + " FPS",
                     string.IsNullOrEmpty(bitrate) ? "码率未知" : bitrate + " kbps",
                     string.IsNullOrEmpty(preset) ? "未知" : preset);
-            } catch {
-                return "读取 OBS 配置失败";
-            }
+            } catch { return "读取 OBS 配置失败"; }
         }
 
         static string MatchIni(string raw, string key) {

@@ -15,8 +15,10 @@ namespace MateLite.Core {
         public string Name = "";
         public bool Running;
         public int ProcessCount;
+        public int ValidCpuProcesses;
         public bool CpuSampleFailed;
         public bool GpuSampleFailed;
+        public bool HasValid3DReading; // 高-10: true ONLY when PDH matched instance & produced valid delta
         public double CpuPercent = -1;
         public double Gpu3DPercent = -1;
         public double GpuEncodePercent = -1;
@@ -26,14 +28,13 @@ namespace MateLite.Core {
     public sealed class TelemetrySnapshot {
         public DateTime TimestampUtc = DateTime.UtcNow;
         public double ElapsedDeltaSeconds;
-        public string StreamApp = "无直播程序"; // "伴侣" | "OBS" | "伴侣 + OBS" | "无直播程序"
+        public string StreamApp = "无直播程序";
+        public string GpuAdapterLuid = "";
         public double SystemCpu = -1;
-        /// <summary>NVML Device 0 general GPU active utilization (NOT equivalent to single 3D engine, fixes M-14).</summary>
         public double NvmlGpuActive = -1;
         public double NvmlGpuEncode = -1;
         public double UsedVramMB = -1;
         public double FreeRamMB = -1;
-        /// <summary>Total streaming pipeline CPU including active Companion OR OBS + Live2D + Face (fixes H-09 & M-15).</summary>
         public double StreamPipelineCpu = -1;
         public double StreamPipelineGpu3D = -1;
         public bool PipelineCpuComplete;
@@ -48,13 +49,18 @@ namespace MateLite.Core {
         public string Mode = "";
         public string Label = "";
         public string Game = "";
+        public bool Live2DEnabled;
         public string StreamApp = "未知";
+        public bool HadMixedApps;
+        public string GpuAdapterLuid = "";
         public bool IsolationOn;
-        public double IsolationActiveRatio; // 0..1 actual verified active ratio (fixes M-16)
+        public double IsolationActiveRatio;
+        public bool CancelledByUser;
         public bool EarlyStopped;
         public double DurationSeconds;
         public int Samples;
-        public double SampleCoverage; // valid pipeline CPU coverage 0..1 (fixes M-15)
+        public double CpuCoverage;
+        public double GpuCoverage;
         public double SystemCpu = -1;
         public double NvmlGpuActive = -1;
         public double NvmlGpuEncode = -1;
@@ -72,6 +78,8 @@ namespace MateLite.Core {
         public double StreamCpuTotal = -1;
         public double Stream3DTotal = -1;
         public int FrameCount;
+        public double FrameTimeSpanSeconds;
+        public int RtssResets;
         public int DroppedAnomalyFrames;
         public double AvgFps = -1;
         public double Low1Fps = -1;
@@ -80,24 +88,17 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// Low-overhead real-time monitor with resettable baselines, primary-adapter GPU 3D filtering,
-    /// complete-sample coverage checks, and honest Companion/OBS parity accounting (fixes H-09, H-10, M-14, M-15, L-02).
+    /// Honest telemetry sampler (fixes 高-10, 中-12, 中-14, 中-15, L-02):
+    /// - Session-scoped process discovery; marks CpuSampleFailed if ANY process in a group fails or restarts.
+    /// - Never emits StreamPipelineGpu3D = 0 when running components lack valid PDH 3D deltas (高-10).
+    /// - Resets primaryAdapterLuid along with differential baselines (中-15).
     /// </summary>
     public sealed class TelemetryEngine : IDisposable {
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool CloseHandle(IntPtr h);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetProcessTimes(IntPtr h, out long birth, out long exit, out long kernel, out long user);
-
-        [DllImport("kernel32.dll")]
-        static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-
-        [DllImport("kernel32.dll")]
-        static extern bool GlobalMemoryStatusEx([In, Out] ulong[] data);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr h, out long birth, out long exit, out long kernel, out long user);
+        [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] ulong[] data);
 
         [DllImport(@"C:\Windows\System32\nvml.dll")] static extern int nvmlInit_v2();
         [DllImport(@"C:\Windows\System32\nvml.dll")] static extern int nvmlShutdown();
@@ -107,14 +108,10 @@ namespace MateLite.Core {
         [DllImport(@"C:\Windows\System32\nvml.dll")] static extern int nvmlDeviceGetMemoryInfo(IntPtr dev, out NvmlMemInfo mem);
 
         [StructLayout(LayoutKind.Sequential)]
-        struct NvmlMemInfo {
-            public ulong Total;
-            public ulong Free;
-            public ulong Used;
-        }
+        struct NvmlMemInfo { public ulong Total; public ulong Free; public ulong Used; }
 
-        // L-02: track NVML init separately from device handle readiness & cache self PID
         readonly int selfPid = Process.GetCurrentProcess().Id;
+        readonly int mySession = Process.GetCurrentProcess().SessionId;
         bool nvmlInitialized;
         bool nvmlDevReady;
         IntPtr nvmlDev;
@@ -130,23 +127,17 @@ namespace MateLite.Core {
             try {
                 if (nvmlInit_v2() == 0) {
                     nvmlInitialized = true;
-                    if (nvmlDeviceGetHandleByIndex_v2(0, out nvmlDev) == 0 && nvmlDev != IntPtr.Zero) {
-                        nvmlDevReady = true;
-                    }
+                    if (nvmlDeviceGetHandleByIndex_v2(0, out nvmlDev) == 0 && nvmlDev != IntPtr.Zero) nvmlDevReady = true;
                 }
-            } catch {
-                nvmlDevReady = false;
-            }
+            } catch { nvmlDevReady = false; }
         }
 
-        /// <summary>
-        /// Resets all differential CPU & GPU baselines (must be called after background pause or warmup, fixes H-10 & M-12).
-        /// </summary>
         public void ResetBaselines() {
             lastTime = -1;
             lastIdle = lastKernel = lastUser = 0;
             lastProcCpu.Clear();
             lastGpuTicks.Clear();
+            primaryAdapterLuid = null; // 中-15
         }
 
         public void Dispose() {
@@ -174,8 +165,7 @@ namespace MateLite.Core {
                 lastIdle = idle; lastKernel = kernel; lastUser = user;
             }
 
-            var memBuf = new ulong[8];
-            memBuf[0] = 64;
+            var memBuf = new ulong[8]; memBuf[0] = 64;
             if (GlobalMemoryStatusEx(memBuf)) snap.FreeRamMB = memBuf[2] / 1048576.0;
 
             if (nvmlDevReady && nvmlDev != IntPtr.Zero) {
@@ -201,14 +191,14 @@ namespace MateLite.Core {
             var byKey = groups.ToDictionary(g => g.Key);
             var pidToKey = new Dictionary<int, string>();
             var nextProcCpu = new Dictionary<string, double>();
-            var validCpuCounts = new Dictionary<string, int>();
 
             var procs = Process.GetProcesses();
             try {
                 foreach (var p in procs) {
+                    string key = null;
                     try {
+                        if (p.SessionId != mySession) continue; // 中-12: same Windows session only
                         string n = p.ProcessName;
-                        string key = null;
                         if (string.Equals(n, "直播伴侣", StringComparison.OrdinalIgnoreCase)) key = "mate_ui";
                         else if (string.Equals(n, "MediaSDK_Server", StringComparison.OrdinalIgnoreCase)) key = "media_sdk";
                         else if (includeLive2D && string.Equals(n, "VTube Studio", StringComparison.OrdinalIgnoreCase)) key = "vts";
@@ -239,20 +229,25 @@ namespace MateLite.Core {
                         if (dt > 0 && lastProcCpu.TryGetValue(id, out prev) && cpuSec >= prev) {
                             double pct = 100.0 * (cpuSec - prev) / dt / Environment.ProcessorCount;
                             cm.CpuPercent = cm.CpuPercent < 0 ? pct : cm.CpuPercent + pct;
-                            int curCnt;
-                            validCpuCounts.TryGetValue(key, out curCnt);
-                            validCpuCounts[key] = curCnt + 1;
+                            cm.ValidCpuProcesses++;
                         } else if (dt > 0) {
-                            // Newly spawned or restarted process in this interval: mark incomplete rather than undercounting (M-15)
                             cm.CpuSampleFailed = true;
                         }
-                    } catch { }
+                    } catch {
+                        // 中-12: Never swallow per-process query exception without marking CpuSampleFailed!
+                        if (key != null && key != "game") byKey[key].CpuSampleFailed = true;
+                    }
                 }
-            } finally {
-                foreach (var p in procs) p.Dispose();
+            } finally { foreach (var p in procs) p.Dispose(); }
+
+            // 中-12: Enforce ValidCpuProcesses == ProcessCount for every running non-game component
+            foreach (var cm in groups) {
+                if (cm.Running && cm.Key != "game" && dt > 0 && cm.ValidCpuProcesses != cm.ProcessCount) {
+                    cm.CpuSampleFailed = true;
+                }
             }
 
-            // Per-process GPU Engine counters filtered to single primary adapter LUID (fixes M-14)
+            // Per-process GPU Engine counters
             var nextGpuTicks = new Dictionary<string, long>();
             bool gpuCategoryOk = false;
             try {
@@ -260,26 +255,24 @@ namespace MateLite.Core {
                     var data = new PerformanceCounterCategory("GPU Engine").ReadCategory()["Running Time"];
                     if (data != null && data.Count > 0) {
                         gpuCategoryOk = true;
-                        var parsed = new List<Tuple<string, int, string, string, long>>();
+                        var parsed = new List<Tuple<string, string, string, string, long>>();
                         var luidActivity = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
                         foreach (string inst in data.Keys) {
                             if (!inst.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) continue;
                             var m = Regex.Match(inst, @"^pid_(\d+)_(luid_[^_]+_[^_]+)_.*_engtype_(3d|videoencode)$", RegexOptions.IgnoreCase);
                             if (!m.Success) continue;
-                            int pid;
-                            string key;
+                            int pid; string key;
                             if (!int.TryParse(m.Groups[1].Value, out pid) || !pidToKey.TryGetValue(pid, out key)) continue;
                             string luid = m.Groups[2].Value;
                             string kind = m.Groups[3].Value.ToLowerInvariant();
                             long raw = data[inst].RawValue;
                             nextGpuTicks[inst] = raw;
-                            parsed.Add(Tuple.Create(inst, pid, key, luid + "|" + kind, raw));
+                            parsed.Add(Tuple.Create(inst, key, luid, kind, raw));
 
                             long prev;
                             if (dt > 0 && lastGpuTicks.TryGetValue(inst, out prev) && raw >= prev) {
-                                long curA;
-                                luidActivity.TryGetValue(luid, out curA);
+                                long curA; luidActivity.TryGetValue(luid, out curA);
                                 luidActivity[luid] = curA + (raw - prev);
                             }
                         }
@@ -287,35 +280,41 @@ namespace MateLite.Core {
                         if (string.IsNullOrEmpty(primaryAdapterLuid) && luidActivity.Count > 0) {
                             primaryAdapterLuid = luidActivity.OrderByDescending(kv => kv.Value).First().Key;
                         }
+                        snap.GpuAdapterLuid = primaryAdapterLuid ?? "";
 
                         foreach (var item in parsed) {
-                            string inst = item.Item1;
-                            string key = item.Item3;
-                            string[] lk = item.Item4.Split('|');
-                            string luid = lk[0], kind = lk[1];
-                            if (!string.IsNullOrEmpty(primaryAdapterLuid) && !string.Equals(luid, primaryAdapterLuid, StringComparison.OrdinalIgnoreCase))
+                            if (!string.IsNullOrEmpty(primaryAdapterLuid) &&
+                                !string.Equals(item.Item3, primaryAdapterLuid, StringComparison.OrdinalIgnoreCase))
                                 continue;
-                            long raw = item.Item5, prev;
-                            if (dt > 0 && lastGpuTicks.TryGetValue(inst, out prev) && raw >= prev) {
-                                double load = (raw - prev) / 100000.0 / dt;
-                                var cm = byKey[key];
-                                if (kind == "3d") cm.Gpu3DPercent = cm.Gpu3DPercent < 0 ? load : cm.Gpu3DPercent + load;
-                                else cm.GpuEncodePercent = cm.GpuEncodePercent < 0 ? load : cm.GpuEncodePercent + load;
+                            long prev;
+                            if (dt > 0 && lastGpuTicks.TryGetValue(item.Item1, out prev) && item.Item5 >= prev) {
+                                double load = (item.Item5 - prev) / 100000.0 / dt;
+                                var cm = byKey[item.Item2];
+                                if (item.Item4 == "3d") {
+                                    cm.HasValid3DReading = true;
+                                    cm.Gpu3DPercent = cm.Gpu3DPercent < 0 ? load : cm.Gpu3DPercent + load;
+                                } else {
+                                    cm.GpuEncodePercent = cm.GpuEncodePercent < 0 ? load : cm.GpuEncodePercent + load;
+                                }
                             }
                         }
                     }
                 }
             } catch { gpuCategoryOk = false; }
 
-            if (!gpuCategoryOk && dt > 0) {
-                foreach (var cm in groups) if (cm.Running) cm.GpuSampleFailed = true;
+            // 高-10: Mark GpuSampleFailed if GPU category failed OR running component has NO valid 3D delta!
+            if (dt > 0) {
+                foreach (var cm in groups) {
+                    if (cm.Running && (!gpuCategoryOk || !cm.HasValid3DReading)) {
+                        cm.GpuSampleFailed = true;
+                    }
+                }
             }
 
             lastProcCpu = nextProcCpu;
             lastGpuTicks = nextGpuTicks;
             lastTime = now;
 
-            // H-09: Detect active streaming app and INCLUDE OBS in total pipeline load!
             bool mateRunning = byKey["mate_ui"].Running || byKey["media_sdk"].Running;
             bool obsRunning = byKey["obs"].Running;
             if (mateRunning && obsRunning) snap.StreamApp = "伴侣 + OBS";
@@ -328,7 +327,7 @@ namespace MateLite.Core {
             if (obsRunning) activePipelineKeys.Add("obs");
             if (includeLive2D) { activePipelineKeys.Add("vts"); activePipelineKeys.Add("face"); }
 
-            // M-15: Only emit pipeline sum when ALL running pipeline components sampled cleanly
+            // 高-10 & 中-12: Require EVERY running pipeline component to have a valid reading before emitting sum!
             double pipeCpu = 0, pipe3D = 0;
             bool anyRunning = false;
             bool cpuComplete = dt > 0;
@@ -338,18 +337,20 @@ namespace MateLite.Core {
                 var c = byKey[k];
                 if (!c.Running) continue;
                 anyRunning = true;
+
                 if (c.CpuSampleFailed || c.CpuPercent < 0) cpuComplete = false;
                 else pipeCpu += c.CpuPercent;
 
-                if (c.GpuSampleFailed) gpuComplete = false;
-                else if (c.Gpu3DPercent >= 0) pipe3D += c.Gpu3DPercent;
+                // 高-10: Missing 3D instance/delta MUST mark gpuComplete = false (NEVER fake 0!)
+                if (c.GpuSampleFailed || !c.HasValid3DReading || c.Gpu3DPercent < 0) gpuComplete = false;
+                else pipe3D += c.Gpu3DPercent;
             }
 
             snap.PipelineCpuComplete = anyRunning && cpuComplete;
             snap.Pipeline3DComplete = anyRunning && gpuComplete;
             snap.StreamPipelineCpu = snap.PipelineCpuComplete ? pipeCpu : -1;
             snap.StreamPipelineGpu3D = snap.Pipeline3DComplete ? pipe3D : -1;
-            snap.ToolCpu = byKey["tool"].CpuPercent;
+            snap.ToolCpu = byKey["tool"].CpuSampleFailed ? -1 : byKey["tool"].CpuPercent;
 
             snap.Components = groups.Where(g => g.Key != "tool" &&
                 (g.Running || g.Key == "mate_ui" || g.Key == "media_sdk" || (includeLive2D && (g.Key == "vts" || g.Key == "face")))).ToList();
@@ -370,7 +371,8 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// Strictly optional, validated, cursor-resettable read-only RTSS shared memory reader (fixes H-10, M-13, L-05).
+    /// Slice-buffered RTSS reader: frames are written into caller-supplied slice buffer and only committed
+    /// when the foreground time slice passes validation (fixes 高-11 & 中-14).
     /// </summary>
     public sealed class OptionalRtssReader : IDisposable {
         MemoryMappedFile map;
@@ -378,11 +380,10 @@ namespace MateLite.Core {
         int pid;
         long entry = -1;
         int cursor = -1;
+        uint lastFrameStamp;
         readonly int[] ring = new int[1024];
         const int BufferOffset = 924;
         const int PositionOffset = BufferOffset + 4096;
-        public readonly List<double> FrameMs = new List<double>();
-        public int DroppedAnomalyFrames { get; private set; }
         public int Resets { get; private set; }
 
         public OptionalRtssReader(int targetPid) { pid = targetPid; }
@@ -392,17 +393,19 @@ namespace MateLite.Core {
                 pid = newPid;
                 entry = -1;
                 cursor = -1;
+                lastFrameStamp = 0;
             }
         }
 
-        /// <summary>
-        /// Resets ring cursor after background pause so background frames never enter foreground stats (fixes H-10).
-        /// </summary>
         public void ResetCursor() {
             cursor = -1;
+            lastFrameStamp = 0;
         }
 
-        public void Poll() {
+        /// <summary>
+        /// Polls new frames strictly into sliceFrames (pass null to only prime cursor).
+        /// </summary>
+        public void PollInto(List<double> sliceFrames, ref int sliceDropped) {
             if (pid <= 0) return;
             try {
                 if (view == null) {
@@ -416,7 +419,6 @@ namespace MateLite.Core {
                 int offset = view.ReadInt32(12);
                 int count = view.ReadInt32(16);
 
-                // M-13: strict RTSS v2.5+ header & bounds validation
                 if (magic != 0x52545353 || version < 0x20005 || version >= 0x30000 ||
                     size < PositionOffset + 4 || offset < 20 || count < 1 || count > 4096 ||
                     offset + (long)size * count > view.Capacity) {
@@ -425,7 +427,7 @@ namespace MateLite.Core {
                 }
 
                 if (entry < 0 || view.ReadInt32(entry) != pid) {
-                    entry = -1; cursor = -1;
+                    entry = -1; cursor = -1; lastFrameStamp = 0;
                     for (int i = 0; i < count; i++) {
                         long p = offset + (long)i * size;
                         if (view.ReadInt32(p) == pid) { entry = p; break; }
@@ -433,12 +435,27 @@ namespace MateLite.Core {
                     if (entry < 0) return;
                 }
 
+                uint curEndStamp = view.ReadUInt32(entry + 272);
                 int pos = view.ReadInt32(entry + PositionOffset) & 1023;
-                if (cursor < 0) { cursor = pos; return; }
+                if (cursor < 0) {
+                    cursor = pos;
+                    lastFrameStamp = curEndStamp;
+                    return;
+                }
+
                 int n = (pos - cursor) & 1023;
-                if (n <= 0) return;
+                // 中-14: Detect full-ring wrap when cursor landed on same index while timestamp advanced significantly
+                if (n == 0) {
+                    if (lastFrameStamp != 0 && curEndStamp != lastFrameStamp && unchecked(curEndStamp - lastFrameStamp) > 2500) {
+                        Resets++;
+                        cursor = pos;
+                    }
+                    lastFrameStamp = curEndStamp;
+                    return;
+                }
+                lastFrameStamp = curEndStamp;
+
                 if (n > 900) {
-                    // Ring buffer likely wrapped/overflowed; resync rather than reading stale data
                     Resets++;
                     cursor = pos;
                     return;
@@ -448,20 +465,18 @@ namespace MateLite.Core {
                 view.ReadArray(entry + BufferOffset + cursor * 4, ring, 0, first);
                 if (first < n) view.ReadArray(entry + BufferOffset, ring, first, n - first);
 
-                // Verify PID did not change mid-read
                 if (view.ReadInt32(entry) != pid) {
                     Resets++;
-                    entry = -1;
-                    cursor = -1;
+                    entry = -1; cursor = -1;
                     return;
                 }
                 cursor = pos;
 
-                // L-05: preserve real long freeze frames up to 60s; count truly invalid <=0 or >60s samples explicitly
+                if (sliceFrames == null) return;
                 for (int i = 0; i < n; i++) {
                     int us = ring[i];
-                    if (us > 0 && us <= 60000000) FrameMs.Add(us / 1000.0);
-                    else DroppedAnomalyFrames++;
+                    if (us > 0 && us <= 60000000) sliceFrames.Add(us / 1000.0);
+                    else sliceDropped++;
                 }
             } catch {
                 Resets++;
@@ -472,7 +487,7 @@ namespace MateLite.Core {
         public void Dispose() {
             if (view != null) { view.Dispose(); view = null; }
             if (map != null) { map.Dispose(); map = null; }
-            entry = -1; cursor = -1;
+            entry = -1; cursor = -1; lastFrameStamp = 0;
         }
     }
 
@@ -485,31 +500,30 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), new UTF8Encoding(false));
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 0.6.1 预览版  ·  60 秒验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6.2 预览版  ·  60 秒验证报告");
             sb.AppendLine("==============================================");
-            sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
-            sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  样本覆盖率：{3:F0}%",
-                summary.Timestamp, summary.DurationSeconds, summary.EarlyStopped ? "（提前终止）" : "", summary.SampleCoverage * 100.0));
-            sb.AppendLine(string.Format("核心隔离：策略{0} · 实际生效占比 {1:F0}%",
-                summary.IsolationOn ? "已启动" : "未启动", summary.IsolationActiveRatio * 100.0));
+            sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（期间含混跑）" : "") + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
+            sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  CPU 覆盖率：{3:F0}%  |  GPU 3D 覆盖率：{4:F0}%",
+                summary.Timestamp, summary.DurationSeconds,
+                summary.CancelledByUser ? "（用户取消）" : (summary.EarlyStopped ? "（未满 60 秒）" : ""),
+                summary.CpuCoverage * 100.0, summary.GpuCoverage * 100.0));
+            sb.AppendLine(string.Format("核心隔离：策略{0} · 实际生效占比 {1:F0}%  |  主适配器 LUID：{2}",
+                summary.IsolationOn ? "已启动" : "未启动", summary.IsolationActiveRatio * 100.0,
+                string.IsNullOrEmpty(summary.GpuAdapterLuid) ? "未匹配" : summary.GpuAdapterLuid));
             sb.AppendLine();
             sb.AppendLine(string.Format("直播链路合计 CPU：{0}   |   直播链路合计 GPU 3D：{1}", Fmt(summary.StreamCpuTotal, "%"), Fmt(summary.Stream3DTotal, "%")));
-            sb.AppendLine(string.Format("系统总 CPU：{0}   |   整卡 GPU 活跃率 (NVML)：{1}   |   整卡编码器：{2}",
+            sb.AppendLine(string.Format("系统总 CPU：{0}   |   整卡 GPU 活跃率 (NVML Dev 0)：{1}   |   整卡编码器：{2}",
                 Fmt(summary.SystemCpu, "%"), Fmt(summary.NvmlGpuActive, "%"), Fmt(summary.NvmlGpuEncode, "%")));
             sb.AppendLine(string.Format("  · 伴侣界面：CPU {0} · 3D {1} · 内存 {2}", Fmt(summary.MateUiCpu, "%"), Fmt(summary.MateUi3D, "%"), Fmt(summary.MateUiMB, " MB")));
             sb.AppendLine(string.Format("  · 采集合成：CPU {0} · 3D {1}", Fmt(summary.MediaSdkCpu, "%"), Fmt(summary.MediaSdk3D, "%")));
-            if (summary.ObsCpu >= 0 || summary.Obs3D >= 0) {
-                sb.AppendLine(string.Format("  · OBS Studio：CPU {0} · 3D {1}", Fmt(summary.ObsCpu, "%"), Fmt(summary.Obs3D, "%")));
-            }
-            if (summary.VtsCpu >= 0 || summary.FaceCpu >= 0) {
-                sb.AppendLine(string.Format("  · VTube Studio：CPU {0} · 3D {1}", Fmt(summary.VtsCpu, "%"), Fmt(summary.Vts3D, "%")));
-                sb.AppendLine(string.Format("  · NVIDIA 面捕：CPU {0} · 3D {1}", Fmt(summary.FaceCpu, "%"), Fmt(summary.Face3D, "%")));
-            }
-            if (summary.FrameCount >= 100) {
+            if (summary.ObsCpu >= 0 || summary.Obs3D >= 0) sb.AppendLine(string.Format("  · OBS Studio：CPU {0} · 3D {1}", Fmt(summary.ObsCpu, "%"), Fmt(summary.Obs3D, "%")));
+            if (summary.VtsCpu >= 0 || summary.Vts3D >= 0) sb.AppendLine(string.Format("  · VTube Studio：CPU {0} · 3D {1}", Fmt(summary.VtsCpu, "%"), Fmt(summary.Vts3D, "%")));
+            if (summary.FaceCpu >= 0 || summary.Face3D >= 0) sb.AppendLine(string.Format("  · NVIDIA 面捕：CPU {0} · 3D {1}", Fmt(summary.FaceCpu, "%"), Fmt(summary.Face3D, "%")));
+            if (summary.FrameCount > 0) {
                 sb.AppendLine();
-                sb.AppendLine(string.Format("游戏逐帧（{0} 帧，异常丢弃 {1} 帧）：均帧 {2} FPS · 1% Low {3} FPS · P99 (最近秩) {4} ms · >33.3ms 长帧 {5}",
-                    summary.FrameCount, summary.DroppedAnomalyFrames, summary.AvgFps.ToString("F1"), summary.Low1Fps.ToString("F1"),
-                    summary.P99FrameMs.ToString("F2"), summary.StallsOver33Ms));
+                sb.AppendLine(string.Format("游戏逐帧（{0} 帧，覆盖 {1:F1} 秒，RTSS 重置 {2} 次，异常丢弃 {3} 帧）：均帧 {4} FPS · 1% Low {5} FPS · P99 (最近秩) {6} ms · >33.3ms 长帧 {7}",
+                    summary.FrameCount, summary.FrameTimeSpanSeconds, summary.RtssResets, summary.DroppedAnomalyFrames,
+                    Fmt(summary.AvgFps, ""), Fmt(summary.Low1Fps, ""), Fmt(summary.P99FrameMs, ""), summary.StallsOver33Ms));
             }
             File.WriteAllText(Path.Combine(dir, "报告.txt"), sb.ToString(), new UTF8Encoding(false));
         }
@@ -530,52 +544,57 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Checks condition parity between two benchmark summaries (fixes H-09 & M-16).
+        /// Comprehensive condition parity guard (fixes 中-13).
+        /// When any warning is present, callers MUST suppress [改善]/[变差] verdict labels!
         /// </summary>
         public static List<string> CheckParityWarnings(BenchSummary a, BenchSummary b) {
             var w = new List<string>();
             if (a == null || b == null) return w;
             if (a.Mode != b.Mode) w.Add("测试模式不同（" + a.Mode + " vs " + b.Mode + "）");
             if (!string.Equals(a.Game, b.Game, StringComparison.OrdinalIgnoreCase)) w.Add("目标游戏不同");
-            if (a.EarlyStopped || b.EarlyStopped) w.Add("包含提前终止的短时记录");
+            if (a.Live2DEnabled != b.Live2DEnabled) w.Add("Live2D 开关配置不同");
+            if (a.CancelledByUser || b.CancelledByUser || a.EarlyStopped || b.EarlyStopped) w.Add("包含提前终止或未满 60 秒记录");
             double minD = Math.Min(a.DurationSeconds, b.DurationSeconds);
             double maxD = Math.Max(a.DurationSeconds, b.DurationSeconds);
             if (minD > 0 && maxD > minD * 1.2) w.Add("有效时长相差超过 20%");
-            if (a.StreamApp == "伴侣 + OBS" || b.StreamApp == "伴侣 + OBS") w.Add("存在伴侣与 OBS 同时混跑记录");
-            if (a.SampleCoverage < 0.8 || b.SampleCoverage < 0.8) w.Add("部分样本链路覆盖率低于 80%");
+            if (a.HadMixedApps || b.HadMixedApps || a.StreamApp == "伴侣 + OBS" || b.StreamApp == "伴侣 + OBS") w.Add("包含伴侣与 OBS 混跑时段");
+            if (a.CpuCoverage < 0.8 || b.CpuCoverage < 0.8) w.Add("链路 CPU 覆盖率低于 80%");
+            if (a.GpuCoverage < 0.8 || b.GpuCoverage < 0.8) w.Add("链路 GPU 3D 覆盖率低于 80%");
+            if (a.IsolationOn && a.IsolationActiveRatio < 0.8 || b.IsolationOn && b.IsolationActiveRatio < 0.8) w.Add("已开隔离但实际生效占比不足 80%");
+            if (a.RtssResets > 0 || b.RtssResets > 0) w.Add("RTSS 帧缓冲曾重置");
             return w;
         }
 
         public static string CompareText(BenchSummary before, BenchSummary after) {
-            if (before == null || after == null) return "请至少完成两次 60 秒验证（如优化前与优化后），系统将自动计算收益差值。";
+            if (before == null || after == null) return "请至少完成两次 60 秒验证，系统将自动计算前后差值。";
             var sb = new StringBuilder();
             sb.AppendLine(string.Format("基线 A：{0} [{1}] ({2:F1}s)   →   对比 B：{3} [{4}] ({5:F1}s)",
                 before.Id, before.StreamApp, before.DurationSeconds,
                 after.Id, after.StreamApp, after.DurationSeconds));
             var warnings = CheckParityWarnings(before, after);
-            if (warnings.Count > 0) sb.AppendLine("⚠ 条件提示（仅供参考）：" + string.Join("；", warnings));
+            bool allowVerdict = warnings.Count == 0;
+            if (!allowVerdict) sb.AppendLine("⚠ 条件不一致（仅列观测差值，不判定改善/变差）：" + string.Join("；", warnings));
             sb.AppendLine("----------------------------------------------------------------");
-            AppendDiff(sb, "直播链路合计 CPU", before.StreamCpuTotal, after.StreamCpuTotal, "%", false);
-            AppendDiff(sb, "直播链路合计 3D", before.Stream3DTotal, after.Stream3DTotal, "%", false);
-            AppendDiff(sb, "采集合成 3D", before.MediaSdk3D, after.MediaSdk3D, "%", false);
-            AppendDiff(sb, "伴侣界面 CPU", before.MateUiCpu, after.MateUiCpu, "%", false);
-            AppendDiff(sb, "OBS CPU", before.ObsCpu, after.ObsCpu, "%", false);
-            AppendDiff(sb, "OBS 3D", before.Obs3D, after.Obs3D, "%", false);
-            AppendDiff(sb, "VTS + 面捕 CPU", SumPos(before.VtsCpu, before.FaceCpu), SumPos(after.VtsCpu, after.FaceCpu), "%", false);
-            AppendDiff(sb, "VTS + 面捕 3D", SumPos(before.Vts3D, before.Face3D), SumPos(after.Vts3D, after.Face3D), "%", false);
-            AppendDiff(sb, "系统总 CPU", before.SystemCpu, after.SystemCpu, "%", false);
-            AppendDiff(sb, "整卡 GPU 活跃率", before.NvmlGpuActive, after.NvmlGpuActive, "%", false);
+            AppendDiff(sb, "直播链路合计 CPU", before.StreamCpuTotal, after.StreamCpuTotal, "%", false, allowVerdict);
+            AppendDiff(sb, "直播链路合计 3D", before.Stream3DTotal, after.Stream3DTotal, "%", false, allowVerdict);
+            AppendDiff(sb, "采集合成 3D", before.MediaSdk3D, after.MediaSdk3D, "%", false, allowVerdict);
+            AppendDiff(sb, "伴侣界面 CPU", before.MateUiCpu, after.MateUiCpu, "%", false, allowVerdict);
+            AppendDiff(sb, "OBS CPU", before.ObsCpu, after.ObsCpu, "%", false, allowVerdict);
+            AppendDiff(sb, "OBS 3D", before.Obs3D, after.Obs3D, "%", false, allowVerdict);
+            AppendDiff(sb, "VTS CPU", before.VtsCpu, after.VtsCpu, "%", false, allowVerdict);
+            AppendDiff(sb, "面捕 CPU", before.FaceCpu, after.FaceCpu, "%", false, allowVerdict);
+            AppendDiff(sb, "VTS 3D", before.Vts3D, after.Vts3D, "%", false, allowVerdict);
+            AppendDiff(sb, "面捕 3D", before.Face3D, after.Face3D, "%", false, allowVerdict);
+            AppendDiff(sb, "系统总 CPU", before.SystemCpu, after.SystemCpu, "%", false, allowVerdict);
+            AppendDiff(sb, "整卡 GPU 活跃率", before.NvmlGpuActive, after.NvmlGpuActive, "%", false, allowVerdict);
             if (before.AvgFps > 0 && after.AvgFps > 0) {
-                AppendDiff(sb, "游戏平均帧率", before.AvgFps, after.AvgFps, " FPS", true);
-                AppendDiff(sb, "游戏 1% Low", before.Low1Fps, after.Low1Fps, " FPS", true);
-                AppendDiff(sb, "P99 帧时间", before.P99FrameMs, after.P99FrameMs, " ms", false);
+                AppendDiff(sb, "游戏平均帧率", before.AvgFps, after.AvgFps, " FPS", true, allowVerdict);
+                AppendDiff(sb, "游戏 1% Low", before.Low1Fps, after.Low1Fps, " FPS", true, allowVerdict);
+                AppendDiff(sb, "P99 帧时间", before.P99FrameMs, after.P99FrameMs, " ms", false, allowVerdict);
             }
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Standard nearest-rank percentile calculation (fixes L-05).
-        /// </summary>
         public static double NearestRankPercentile(double[] sorted, double p) {
             if (sorted == null || sorted.Length == 0) return -1;
             int idx = (int)Math.Ceiling(p * sorted.Length) - 1;
@@ -583,12 +602,7 @@ namespace MateLite.Core {
             return sorted[idx];
         }
 
-        static double SumPos(double a, double b) {
-            if (a < 0 && b < 0) return -1;
-            return Math.Max(0, a) + Math.Max(0, b);
-        }
-
-        static void AppendDiff(StringBuilder sb, string label, double a, double b, string unit, bool higherBetter) {
+        static void AppendDiff(StringBuilder sb, string label, double a, double b, string unit, bool higherBetter, bool allowVerdict) {
             if (a < 0 && b < 0) return;
             string delta = "—";
             string verdict = "";
@@ -596,7 +610,9 @@ namespace MateLite.Core {
                 double d = b - a;
                 string du = unit == "%" ? " pp" : unit;
                 delta = d.ToString("+0.00;-0.00;0.00") + du;
-                if (Math.Abs(d) >= (unit == "%" ? 0.3 : 1.0)) {
+                if (!allowVerdict) {
+                    verdict = "  [仅观测]";
+                } else if (Math.Abs(d) >= (unit == "%" ? 0.3 : 1.0)) {
                     bool good = higherBetter ? d > 0 : d < 0;
                     verdict = good ? "  [改善]" : "  [变差]";
                 }

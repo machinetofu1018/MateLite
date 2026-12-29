@@ -38,7 +38,7 @@ namespace MateLite.UI {
 
             var titleBox = new StackPanel();
             titleBox.Children.Add(Theme.Text("核心优化配置", 22, Theme.Ink, true));
-            titleBox.Children.Add(Theme.Text("仅保留实测高收益优化项 · 每次写入均留存字节级原始备份，随时无损还原", 12, Theme.Muted));
+            titleBox.Children.Add(Theme.Text("逐项可选、按批次留存字节级快照与校验和，随时按事务还原（实际收益以本机实测为准）", 12, Theme.Muted));
             top.Children.Add(titleBox);
             page.Children.Add(top);
 
@@ -46,31 +46,31 @@ namespace MateLite.UI {
 
             // Card 1: CPU Core Isolation
             var c1 = new StackPanel();
-            c1.Children.Add(SectionHeader("01  多核 CPU 隔离与 Electron 网页限速", "实时生效 · 无需重启", Theme.EmeraldSoft, Theme.Emerald));
+            c1.Children.Add(SectionHeader("01  多核 CPU 软隔离与 Electron 网页限速", "实时生效 · 无需重启", Theme.EmeraldSoft, Theme.Emerald));
             c1.Children.Add(Theme.SettingRow(
                 "隔离伴侣 Electron 渲染与辅助进程",
-                "将无视休眠的 Chromium 网页/弹幕子进程绑定至隔离区（" + host.Topology.IsolatedRangeLabel + "），严密保护 MediaSDK 推流。",
-                "减少抢核卡顿", Theme.CyanSoft, Theme.Cyan,
+                "将 Chromium 网页/弹幕子进程软绑定至隔离区（" + host.Topology.IsolatedRangeLabel + "），保护 MediaSDK 推流与音频。",
+                "核心隔离", Theme.CyanSoft, Theme.Cyan,
                 host.Config.IsolateMateUi, v => SavePolicy(c => c.IsolateMateUi = v), out dummy));
             c1.Children.Add(Theme.SettingRow(
-                "Electron 网页渲染进程 CPU 硬上限 15%",
-                "使用 Win32 Job Object 限制网页进程突发 V8 GC / 礼物动画尖峰，不影响视频编码与音频。",
-                "稳住 1% Low", Theme.EmeraldSoft, Theme.Emerald,
+                "Electron 网页渲染进程 CPU 硬上限 15%（需同时开启伴侣隔离）",
+                "通过命名 Win32 Job Object 限制网页渲染进程突刺，不影响 MediaSDK 编码；关闭伴侣隔离时同步解除限速。",
+                "Job 限速", Theme.EmeraldSoft, Theme.Emerald,
                 host.Config.CapElectronCpu, v => SavePolicy(c => c.CapElectronCpu = v), out dummy));
             c1.Children.Add(Theme.SettingRow(
                 "隔离 VTube Studio 与 NVIDIA 面捕至隔离核",
-                "避免 Live2D 与面捕线程在游戏核上随机切换冲刷 3D V-Cache。",
-                "Live2D 必开", Theme.IndigoSoft, Theme.Indigo,
+                "将 VTS 与面捕进程软绑定至隔离区，减少与游戏线程的核心争抢。",
+                "Live2D 可选", Theme.IndigoSoft, Theme.Indigo,
                 host.Config.IsolateLive2D, v => SavePolicy(c => c.IsolateLive2D = v), out dummy));
             c1.Children.Add(Theme.SettingRow(
                 "降低后台界面优先级 + EcoQoS 节能调度",
-                "叠加系统级低优先级与能效调度，作为核心隔离的第二层缓冲。",
-                "辅助减震", Theme.WellBg, Theme.Muted,
+                "仅调整伴侣后台界面与辅助进程，停止时按原始状态回读还原。",
+                "调度辅助", Theme.WellBg, Theme.Muted,
                 host.Config.LowerBackgroundPriority, v => SavePolicy(c => c.LowerBackgroundPriority = v), out dummy));
             c1.Children.Add(Theme.SettingRow(
                 "持续隔离模式（伴侣退到后台即生效，不限游戏）",
-                "关闭时仅在选定游戏处于前台才触发隔离；开启后只要切离伴侣窗口即保持隔离。",
-                "可选", Theme.WellBg, Theme.Muted,
+                "关闭时仅在选定游戏处于前台才触发隔离；开启后切离伴侣窗口即保持隔离。",
+                "触发条件", Theme.WellBg, Theme.Muted,
                 host.Config.IsolateAlways, v => SavePolicy(c => c.IsolateAlways = v), out dummy));
             page.Children.Add(Theme.Card(c1));
 
@@ -84,24 +84,24 @@ namespace MateLite.UI {
             c2.Children.Add(auditWell2);
 
             c2.Children.Add(Theme.SettingRow(
-                "NVENC 编码预设 p6 → p4（对齐 OBS 游戏直播标准）",
-                "关闭高复杂度 Look-ahead / Psycho Visual，把编码留给空闲 NVENC 独立硅片，停止抢占游戏 GPU 3D。",
-                "降 3D 抢占", Theme.CyanSoft, Theme.Cyan,
+                "NVENC 编码预设 p5/p6/p7 → p4（仅限确认 NVENC）",
+                "关闭 Look-ahead 与 PsychoVisualTuning，降低编码器对 GPU 3D/CUDA 的附加消耗（不修改 x264 或更低预设）。",
+                "编码预设", Theme.CyanSoft, Theme.Cyan,
                 host.Config.OptimizeNvencPreset, v => SavePolicy(c => c.OptimizeNvencPreset = v), out dummy));
             c2.Children.Add(Theme.SettingRow(
                 "停用常驻特效合成器（useEffectComposer）与飞行礼物",
-                "不开美颜/AR 贴纸时彻底卸载冗余特效合成管线，直接削减 MediaSDK_Server 3D 渲染开销。",
-                "高收益", Theme.EmeraldSoft, Theme.Emerald,
+                "无需伴侣内置美颜/AR 贴纸时关闭特效合成器配置项，应用后请核对画面与实测 3D 变化。",
+                "合成减负", Theme.EmeraldSoft, Theme.Emerald,
                 host.Config.DisableEffectComposer, v => SavePolicy(c => c.DisableEffectComposer = v), out dummy));
             c2.Children.Add(Theme.SettingRow(
-                "关闭 5 项后台 AI 分析流与花哨礼物/活动动效",
-                "关闭精彩时刻/AI 评论/语音触发及 Electron 礼物动画渲染，减少后台周期抖动。",
-                "减内存与卡顿", Theme.WellBg, Theme.InkSoft,
+                "关闭 5 项后台 AI 分析流与礼物/活动动效",
+                "关闭精彩时刻/AI 评论/语音触发及消息动效渲染开关。",
+                "界面精简", Theme.WellBg, Theme.InkSoft,
                 host.Config.DisableAiAndGifts, v => SavePolicy(c => c.DisableAiAndGifts = v), out dummy));
             c2.Children.Add(Theme.SettingRow(
-                "游戏与 VTS 捕获源对齐 60 FPS",
-                "防止采集端以 144/240 FPS 过度抓取再丢弃帧，与 60 帧直播输出严格同步。",
-                "对齐输出", Theme.WellBg, Theme.InkSoft,
+                "游戏与 VTS 捕获源对齐输出帧率（仅限精确 30/60 FPS）",
+                "将当前场景中已存在的游戏捕获源限帧对齐到伴侣整数输出帧率。",
+                "捕获对齐", Theme.WellBg, Theme.InkSoft,
                 host.Config.AlignCapture60, v => SavePolicy(c => c.AlignCapture60 = v), out dummy));
 
             var b2 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
@@ -114,7 +114,7 @@ namespace MateLite.UI {
 
             // Card 3: VTS & NVIDIA Face Tracking
             var c3 = new StackPanel();
-            c3.Children.Add(SectionHeader("03  VTube Studio & NVIDIA 面捕减负", "头号 CPU/3D 耗电大户 · 退出 VTS 后应用", Theme.AmberSoft, Theme.Amber));
+            c3.Children.Add(SectionHeader("03  VTube Studio & NVIDIA 面捕配置", "退出 VTS 后应用 · 效果以实测为准", Theme.AmberSoft, Theme.Amber));
             vtsAuditText = Theme.Mono("正在读取 VTube Studio 配置…", 11.5, Theme.InkSoft);
             vtsAuditText.LineHeight = 20;
             var auditWell3 = Theme.Card(vtsAuditText, 12, 9, Theme.WellBg, Theme.BorderSoft);
@@ -122,19 +122,19 @@ namespace MateLite.UI {
             c3.Children.Add(auditWell3);
 
             c3.Children.Add(Theme.SettingRow(
-                "关闭 VTS 抢占高 GPU 优先级（Config_SetGPUPriority）",
-                "VTS 默认会向驱动申请高 GPU 优先级直接与游戏抢显卡，关闭后显著改善游戏帧时间。",
-                "强烈推荐", Theme.RoseSoft, Theme.Rose,
+                "关闭 VTS 高 GPU 优先级（Config_SetGPUPriority）",
+                "取消 VTS 向显卡请求的高调度优先级，应用后请通过 60 秒对比核实游戏帧时间变化。",
+                "GPU 优先级", Theme.RoseSoft, Theme.Rose,
                 host.Config.DisableVtsGpuPriority, v => SavePolicy(c => c.DisableVtsGpuPriority = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "NVIDIA 面捕输入降载（1080p Level_6 → 720p/480p Level_4）",
-                "Maxine 人脸模型内部本就会下采样，降低输入分辨率几乎不影响表情精度，却能直砍 3D 与 CPU 开销。",
-                "最高收益", Theme.EmeraldSoft, Theme.Emerald,
+                "降低面捕输入分辨率与追踪档位（仅降不升）",
+                "当当前分辨率高于目标值时下调至 720p/480p 并将 Level_6 调整为 Level_4；应用后请核对眨眼与口型精度。",
+                "面捕输入", Theme.EmeraldSoft, Theme.Emerald,
                 host.Config.DownscaleVtsWebcam, v => SavePolicy(c => c.DownscaleVtsWebcam = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "窗口分辨率上限 1280×720（避免 2K 透明纹理缩放）",
-                "避免 VTS 以 2560×1440 输出透明大纹理让伴侣每秒 60 次缩放到画布一角，纹理像素量直降 75%。",
-                "降合成 3D", Theme.CyanSoft, Theme.Cyan,
+                "窗口分辨率等比缩至 1280×720 边界内",
+                "保持原宽高比缩小超大窗口（不放大竖屏/小窗口），减少高分辨率透明纹理缩放开销。",
+                "窗口缩放", Theme.CyanSoft, Theme.Cyan,
                 host.Config.LimitVtsWindow720p, v => SavePolicy(c => c.LimitVtsWindow720p = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
                 "单模型遮罩显存 8K/256 → 4K/64（需有效日志峰值 ≤ 64）",
@@ -216,22 +216,31 @@ namespace MateLite.UI {
             loading = true;
             try {
                 var m = MateOptimizer.Inspect();
+                string effTxt = !m.UseEffectComposer.HasValue ? "未知" : (m.UseEffectComposer.Value ? "开" : "关");
+                string mWarn = string.IsNullOrEmpty(m.AuditWarning) ? "" : "\n⚠ " + m.AuditWarning;
                 mateAuditText.Text = m.Installed
-                    ? string.Format("版本 {0} · 输出 {1} @ {2} FPS · {3} ({4} kbps) · 预设 {5}\n特效合成器：{6} · AI 流：{7}/5 · 礼物动效：{8}/8 · 捕获：{9}",
+                    ? string.Format("版本 {0} · 输出 {1} @ {2} · {3} ({4}) · 预设 {5}\n特效合成器：{6} · AI 流：{7} · 礼物动效：{8} · 捕获：{9}{10}",
                         string.IsNullOrEmpty(m.Version) ? "未知" : m.Version,
-                        m.Resolution, m.Fps, m.Encoder, m.Bitrate, m.Preset,
-                        m.UseEffectComposer ? "开（建议关闭）" : "关",
-                        m.EnabledAiCount, m.EnabledGiftAnimCount, m.CaptureSummary)
+                        m.Resolution, m.Fps >= 0 ? m.Fps + " FPS" : "未知",
+                        m.Encoder, m.Bitrate >= 0 ? m.Bitrate + " kbps" : "未知", m.Preset,
+                        effTxt,
+                        m.EnabledAiCount >= 0 ? m.EnabledAiCount + "/5" : "未知",
+                        m.EnabledGiftAnimCount >= 0 ? m.EnabledGiftAnimCount + "/8" : "未知",
+                        m.CaptureSummary, mWarn)
                     : "未检测到抖音直播伴侣配置目录（%APPDATA%\\webcast_mate）。";
 
                 var v = VtsOptimizer.Inspect();
                 string maskPeak = v.ObservedMaxMasks < 0 ? "未知（无日志，跳过自动压缩）" : v.ObservedMaxMasks.ToString();
+                string vWarn = string.IsNullOrEmpty(v.AuditWarning) ? "" : "\n⚠ " + v.AuditWarning;
                 vtsAuditText.Text = v.Installed
-                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} FPS ({3})\n渲染窗口：{4}×{5} · 遮罩：{6}/{7} (日志峰值：{8}) · Spout2：{9}",
-                        v.SetGpuPriority ? "开（正与游戏抢卡）" : "关",
+                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} ({3})\n渲染窗口：{4} · 遮罩：{5} (日志峰值：{6}) · Spout2：{7}{8}",
+                        !v.SetGpuPriority.HasValue ? "未知" : (v.SetGpuPriority.Value ? "开" : "关"),
                         v.WebcamRes, v.WebcamFps, v.TrackingQuality,
-                        v.WindowResX, v.WindowResY, v.MaskRes, v.MaskCount, maskPeak,
-                        v.SpoutOn ? "开" : "关")
+                        v.WindowResX > 0 && v.WindowResY > 0 ? (v.WindowResX + "×" + v.WindowResY) : "未知",
+                        v.MaskRes > 0 && v.MaskCount > 0 ? (v.MaskRes + "/" + v.MaskCount) : "未知",
+                        maskPeak,
+                        !v.SpoutOn.HasValue ? "未知" : (v.SpoutOn.Value ? "开" : "关"),
+                        vWarn)
                     : "未检测到 VTube Studio（普通游戏直播无需关注）。";
 
                 var s = SystemTuner.Inspect();

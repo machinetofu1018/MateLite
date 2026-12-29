@@ -14,7 +14,7 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.1 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.2 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
@@ -25,6 +25,9 @@ namespace MateLite.UI {
             }
         }
         bool syncingWorker;
+        bool togglingWorker;
+        bool wasWorkerRunning;
+        bool homeSamplingPaused;
 
         readonly IsolatorClient isolator = new IsolatorClient();
         readonly TelemetryEngine telemetry = new TelemetryEngine();
@@ -86,11 +89,15 @@ namespace MateLite.UI {
             pollTimer.Tick += delegate { PollTick(); };
             Loaded += delegate {
                 if (!testMode) {
-                    int orphaned = CoreIsolator.RecoverOrphanedEntries();
-                    if (orphaned > 0) ShowToast("检测到未还原的残留调度", "有 " + orphaned + " 个上次异常退出的进程未能自动还原，请重启伴侣或以管理员重试。", true);
+                    var rec = CoreIsolator.RecoverOrphanedEntries();
+                    if (!rec.IsClean) ShowToast("检测到未还原的残留调度", "上次异常退出残留未还原项（" + rec.UnresolvedProcesses + "），请检查权限或重启伴侣。", true);
                 }
                 PollTick();
                 if (!testMode) pollTimer.Start();
+            };
+            StateChanged += delegate {
+                if (WindowState == WindowState.Minimized) MarkHomePaused();
+                else if (currentPage == 0 && homeSamplingPaused) ResumeHomeBaseline();
             };
             Closed += delegate {
                 exiting = true;
@@ -128,7 +135,7 @@ namespace MateLite.UI {
             bt.Children.Add(Theme.Text("伴侣轻跑", 15.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
             verRow.Children.Add(Theme.Mono("MATELITE", 10, Theme.Cyan, true));
-            var vPill = Theme.Pill("0.6.1 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
+            var vPill = Theme.Pill("0.6.2 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
             vPill.Margin = new Thickness(6, 0, 0, 0);
             vPill.Padding = new Thickness(6, 1, 6, 1);
             verRow.Children.Add(vPill);
@@ -298,7 +305,20 @@ namespace MateLite.UI {
             return tpl;
         }
 
+        void MarkHomePaused() {
+            homeSamplingPaused = true;
+            if (Home != null) Home.NotifySamplingPaused();
+        }
+
+        void ResumeHomeBaseline() {
+            homeSamplingPaused = false;
+            telemetry.ResetBaselines();
+            if (Home != null) Home.NotifySamplingPaused();
+        }
+
         public void Navigate(int index) {
+            if (currentPage == 0 && index != 0) MarkHomePaused();
+            bool returningHome = (currentPage != 0 && index == 0);
             currentPage = index;
             for (int i = 0; i < 3; i++) {
                 bool active = (i == index);
@@ -307,6 +327,7 @@ namespace MateLite.UI {
                 navIcons[i].Foreground = Theme.Brush(active ? Theme.Cyan : Theme.Muted);
                 navIndicators[i].Background = active ? Theme.Brush(Theme.Cyan) : Brushes.Transparent;
             }
+            if (returningHome) ResumeHomeBaseline();
             if (index == 1) Tune.RefreshAudits();
             if (index == 2) Verify.ReloadHistory();
         }
@@ -341,31 +362,42 @@ namespace MateLite.UI {
         }
 
         public async void ToggleIsolation() {
-            if (isolator.IsRunning) {
-                bool ok = isolator.Stop();
-                UpdateIsolationUi(false, null);
-                ShowToast(ok ? "核心隔离已停止" : "还原未完全确认",
-                    ok ? "已回读验证并还原全部进程的 CPU Sets、Job 限速与优先级。" : "部分进程未能验证还原，请检查残留权限或重启直播伴侣。", !ok);
-                return;
-            }
-            bool elevate = Config.WorkerAsAdmin;
-            if (!elevate && CoreIsolator.NeedsElevationForMate()) {
-                var ans = MessageBox.Show(this,
-                    "检测到直播伴侣以更高权限运行，Windows 拒绝普通权限调整其核心隔离。\n是否仅为后台隔离进程请求管理员权限？",
-                    "需要隔离权限", MessageBoxButton.OKCancel, MessageBoxImage.Information);
-                if (ans != MessageBoxResult.OK) return;
-                elevate = true;
-            }
+            if (togglingWorker) return;
+            togglingWorker = true;
             try {
-                isolator.Start(BuildPolicy(), elevate);
-                var st = await isolator.SyncAsync(BuildPolicy(), 1500);
-                UpdateIsolationUi(isolator.IsRunning, st);
-                ShowToast("核心隔离已开启", "隔离区：" + Topology.IsolatedRangeLabel + " · MediaSDK 推流受保护。", false);
-            } catch (Exception ex) {
-                isolator.Stop();
-                UpdateIsolationUi(false, null);
-                ShowToast("未能开启核心隔离", ex.Message, true);
-            }
+                if (isolator.IsRunning || wasWorkerRunning) {
+                    bool ok = await isolator.StopAsync();
+                    wasWorkerRunning = false;
+                    UpdateIsolationUi(false, null);
+                    ShowToast(ok ? "核心隔离已停止" : "还原未完全确认",
+                        ok ? "已回读验证并还原全部进程的 CPU Sets、Job 限速与优先级。" : "部分进程或 Job 限速未能验证还原，请检查残留权限或重启伴侣。", !ok);
+                    return;
+                }
+                bool elevate = Config.WorkerAsAdmin;
+                if (!elevate && CoreIsolator.NeedsElevationForMate()) {
+                    var ans = MessageBox.Show(this,
+                        "检测到直播伴侣以更高权限运行，Windows 拒绝普通权限调整其核心隔离。\n是否仅为后台隔离进程请求管理员权限？",
+                        "需要隔离权限", MessageBoxButton.OKCancel, MessageBoxImage.Information);
+                    if (ans != MessageBoxResult.OK) return;
+                    elevate = true;
+                }
+                Exception startErr = null;
+                try {
+                    await isolator.StartAsync(BuildPolicy(), elevate);
+                    wasWorkerRunning = true;
+                    var st = await isolator.SyncAsync(BuildPolicy(), 1500);
+                    UpdateIsolationUi(isolator.IsRunning, st);
+                    ShowToast("核心隔离已开启", "隔离区：" + Topology.IsolatedRangeLabel + " · MediaSDK 推流受保护。", false);
+                } catch (Exception ex) {
+                    startErr = ex;
+                }
+                if (startErr != null) {
+                    await isolator.StopAsync();
+                    wasWorkerRunning = false;
+                    UpdateIsolationUi(false, null);
+                    ShowToast("未能开启核心隔离", startErr.Message, true);
+                }
+            } finally { togglingWorker = false; }
         }
 
         public void SafeLaunch() {
@@ -388,9 +420,18 @@ namespace MateLite.UI {
         }
 
         void PollTick() {
-            if (isolator.IsRunning) SyncWorkerPolicy();
-            if (!IsVisible || WindowState == WindowState.Minimized) return;
+            // 中-04: Detect worker crash/unexpected exit and immediately refresh UI + run orphan check
+            if (isolator.IsRunning) {
+                SyncWorkerPolicy();
+            } else if (wasWorkerRunning && !togglingWorker) {
+                wasWorkerRunning = false;
+                var rec = CoreIsolator.RecoverOrphanedEntries();
+                UpdateIsolationUi(false, null);
+                ShowToast("隔离后台进程已意外退出", rec.IsClean ? "已自动核对并还原残留状态。" : "仍有未确认还原项，请重启直播伴侣。", true);
+            }
+            if (!IsVisible || WindowState == WindowState.Minimized) { MarkHomePaused(); return; }
             if (currentPage == 0) {
+                if (homeSamplingPaused) ResumeHomeBaseline();
                 var snap = telemetry.Sample(Config.GameProcess, Config.UseLive2D);
                 Home.UpdateTelemetry(snap);
             }
@@ -433,6 +474,7 @@ namespace MateLite.UI {
         }
 
         public void FoldToTray() {
+            MarkHomePaused();
             if (tray == null || exiting) { WindowState = WindowState.Minimized; return; }
             savedState = WindowState;
             tray.Visible = true;
@@ -444,6 +486,7 @@ namespace MateLite.UI {
             if (!IsVisible) { Show(); WindowState = savedState; }
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             if (tray != null) tray.Visible = false;
+            if (currentPage == 0) ResumeHomeBaseline();
             Activate();
             Focus();
         }
