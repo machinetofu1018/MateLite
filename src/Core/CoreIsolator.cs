@@ -905,7 +905,8 @@ namespace MateLite.Core {
                                         string.Equals(name, "MediaAnalyze", StringComparison.OrdinalIgnoreCase));
                                     bool candidateLive2d = pol.IsolateLive2D && (
                                         string.Equals(name, "VTube Studio", StringComparison.OrdinalIgnoreCase) ||
-                                        string.Equals(name, "ExpressionApp", StringComparison.OrdinalIgnoreCase));
+                                        string.Equals(name, "ExpressionApp", StringComparison.OrdinalIgnoreCase) ||
+                                        string.Equals(name, "facetracker", StringComparison.OrdinalIgnoreCase));
                                     if (!candidateMate && !candidateLive2d) continue;
 
                                     NativeHandle h = new NativeHandle(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, p.Id));
@@ -947,7 +948,8 @@ namespace MateLite.Core {
                                         } else if (candidateLive2d) {
                                             bool validVts = string.Equals(handleProcName, "VTube Studio", StringComparison.OrdinalIgnoreCase) &&
                                                 !string.IsNullOrEmpty(vtsDir) && AppPaths.IsPathInsideDir(imgPath, vtsDir);
-                                            bool validFace = string.Equals(handleProcName, "ExpressionApp", StringComparison.OrdinalIgnoreCase) &&
+                                            bool validFace = (string.Equals(handleProcName, "ExpressionApp", StringComparison.OrdinalIgnoreCase) ||
+                                                string.Equals(handleProcName, "facetracker", StringComparison.OrdinalIgnoreCase)) &&
                                                 ((!string.IsNullOrEmpty(vtsDir) && AppPaths.IsPathInsideDir(imgPath, vtsDir)) ||
                                                  AppPaths.IsPathInsideDir(imgPath, @"C:\Program Files\NVIDIA Corporation"));
                                             if (validVts || validFace) role = "live2d";

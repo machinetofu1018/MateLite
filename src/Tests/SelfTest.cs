@@ -20,7 +20,7 @@ namespace MateLite.Tests {
             Directory.CreateDirectory(outputDir);
 
             var log = new StringBuilder();
-            log.AppendLine("=== MateLite 0.6.6 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
+            log.AppendLine("=== MateLite 0.6.7 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
             log.AppendLine("TestRoot: " + testRoot + " | OutDir: " + outputDir);
 
             // 1. CPU Topology, non-contiguous formatting & numeric version compare
@@ -150,12 +150,12 @@ namespace MateLite.Tests {
 
             byte[] origVts = Encoding.UTF8.GetBytes("{\"UnknownPluginSettings\":[{\"Key\":\"Config_SetGPUPriority\",\"Value\":true}],\"BoolData\":[{\"Key\":\"Config_SetGPUPriority\",\"Value\":true},{\"Key\":\"Config_Spout_On\",\"Value\":true},{\"Key\":\"Config_UseMicrophone\",\"Value\":false},{\"Key\":\"Config_RecordMicrophone\",\"Value\":true}],\"StringData\":[{\"Key\":\"Config_Webcam_Resolution\",\"Value\":\"960 x 1080\"},{\"Key\":\"Config_Webcam_Tracking_Quality\",\"Value\":\"Level_6\"}],\"IntData\":[{\"Key\":\"Config_SetWindowResX\",\"Value\":800},{\"Key\":\"Config_SetWindowResY\",\"Value\":1000},{\"Key\":\"Config_Live2DMaskTextureResolution\",\"Value\":8192},{\"Key\":\"Config_Live2DMaskCount\",\"Value\":256}]}");
             File.WriteAllBytes(Path.Combine(tmpVts, @"Config\vts_config.json"), origVts);
-            var vCfg = new AppConfig { DisableVtsGpuPriority = true, DownscaleVtsWebcam = true, LowerVtsTrackingQuality = false, TargetWebcamRes = "1280 x 720", LimitVtsWindow720p = true, CompressVtsMask64 = true, DisableUnusedVtsMicRecord = false, ManageVtsSpout = false };
+            var vCfg = new AppConfig { DisableVtsGpuPriority = true, DownscaleVtsWebcam = true, TargetWebcamRes = "1280 x 720", LimitVtsWindow720p = true, CompressVtsMask64 = true, DisableUnusedVtsMicRecord = false, ManageVtsSpout = false };
             VtsOptimizer.Apply(vCfg, tmpVts, true);
             var va = VtsOptimizer.Inspect(tmpVts);
             Assert(va.SetGpuPriority == false && va.WebcamRes == "960 x 1080" && va.TrackingQuality == "Level_6" &&
                 va.WindowResX == 576 && va.WindowResY == 720 && va.MaskCount == 256 && va.SpoutOn == true && va.RecordMicrophone == true,
-                "VTS bounds, typed array whitelist & switches");
+                "VTS bounds, typed array whitelist, NVIDIA Level_6 preservation & switches");
             VtsOptimizer.RestoreLatest(tmpVts, true);
             Assert(File.ReadAllBytes(Path.Combine(tmpVts, @"Config\vts_config.json")).SequenceEqual(origVts), "VTS byte-exact restore");
             log.AppendLine("[OK] [Unit] VtsOptimizer 中-06 typed-array whitelist, portrait guard & byte-exact restore OK");

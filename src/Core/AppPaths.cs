@@ -32,10 +32,9 @@ namespace MateLite.Core {
         public bool DisableAiAndGifts = true;
         public bool AlignCapture60 = true;
 
-        // VTS static optimization options
+        // VTS static optimization options (LowerVtsTrackingQuality removed in 0.6.7: Level_6 is NVIDIA RTX Broadcast!)
         public bool DisableVtsGpuPriority = true;
         public bool DownscaleVtsWebcam = true;
-        public bool LowerVtsTrackingQuality = true;
         public string TargetWebcamRes = "1280 x 720";
         public bool LimitVtsWindow720p = true;
         public bool CompressVtsMask64 = true;
@@ -501,6 +500,63 @@ namespace MateLite.Core {
             if (!string.Equals(parent, doneDir, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("归档目录越界：" + txId);
             return resolved;
+        }
+
+        public static long GetLatestStandaloneGlobalSeq(string scope, string expectedSourceRoot) {
+            string dir = SnapshotsDir(scope);
+            if (!Directory.Exists(dir) || string.IsNullOrEmpty(expectedSourceRoot)) return -1;
+            var js = new JavaScriptSerializer();
+            string normRoot = Path.GetFullPath(expectedSourceRoot);
+            long best = -1;
+            foreach (var sub in Directory.GetDirectories(dir)) {
+                string mf = Path.Combine(sub, "manifest.json");
+                if (!File.Exists(mf)) continue;
+                try {
+                    string rawText = File.ReadAllText(mf, Encoding.UTF8);
+                    var raw = js.Deserialize<Dictionary<string, object>>(rawText);
+                    var m = js.Deserialize<BackupManifest>(rawText);
+                    string err;
+                    if (!ValidateBackupManifestSchema(raw, m, out err)) continue;
+                    bool hasPayload = (m.Files != null && m.Files.Count > 0) || m.VtsWindowChanged;
+                    if (hasPayload && string.IsNullOrEmpty(m.ParentBatchId) && m.State != "restored" &&
+                        string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase)) {
+                        if (m.GlobalSeq > best) best = m.GlobalSeq;
+                    }
+                } catch { }
+            }
+            return best;
+        }
+
+        public static int CountActiveUndoLayers(string mateRoot, string vtsSa) {
+            int count = 0;
+            var js = new JavaScriptSerializer();
+            if (Directory.Exists(UnifiedBatchDir)) {
+                foreach (var f in Directory.GetFiles(UnifiedBatchDir, "*.json")) {
+                    try {
+                        var b = js.Deserialize<UnifiedBatchManifest>(File.ReadAllText(f, Encoding.UTF8));
+                        if (b != null && b.State != "restored") count++;
+                    } catch { }
+                }
+            }
+            foreach (var pair in new[] { Tuple.Create("mate", mateRoot), Tuple.Create("vts", vtsSa) }) {
+                if (string.IsNullOrEmpty(pair.Item2)) continue;
+                string dir = SnapshotsDir(pair.Item1);
+                if (!Directory.Exists(dir)) continue;
+                string norm = Path.GetFullPath(pair.Item2);
+                foreach (var sub in Directory.GetDirectories(dir)) {
+                    string mf = Path.Combine(sub, "manifest.json");
+                    if (!File.Exists(mf)) continue;
+                    try {
+                        var m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                        bool hasPayload = m != null && ((m.Files != null && m.Files.Count > 0) || m.VtsWindowChanged);
+                        if (hasPayload && string.IsNullOrEmpty(m.ParentBatchId) && m.State != "restored" &&
+                            string.Equals(Path.GetFullPath(m.SourceRoot), norm, StringComparison.OrdinalIgnoreCase))
+                            count++;
+                    } catch { }
+                }
+            }
+            if (SystemTuner.HasStandaloneGameModeBackupNewerThan(-1)) count++;
+            return count;
         }
 
         public static bool HasCommittedSnapshot(string scope, string expectedSourceRoot = null) {

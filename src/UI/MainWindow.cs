@@ -14,7 +14,7 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.6 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.7 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
@@ -143,7 +143,7 @@ namespace MateLite.UI {
             bt.Children.Add(Theme.Text("伴侣轻跑", 17.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
             verRow.Children.Add(Theme.Text("MateLite", 12, Theme.Subtle, true));
-            var vPill = Theme.Pill("0.6.6", Theme.CyanSoft, Theme.Cyan, 11);
+            var vPill = Theme.Pill("0.6.7", Theme.CyanSoft, Theme.Cyan, 11);
             vPill.Margin = new Thickness(7, 0, 0, 0);
             vPill.Padding = new Thickness(7, 1, 7, 1);
             verRow.Children.Add(vPill);
@@ -566,7 +566,7 @@ namespace MateLite.UI {
                 trayVerifyItem.Visible = Config.DebugMode;
                 trayMenu.Items.Add(new Forms.ToolStripSeparator());
                 trayMenu.Items.Add("退出并还原调度", null, (s, e) => Dispatcher.BeginInvoke(new Action(Close)));
-                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.6.6", ContextMenuStrip = trayMenu };
+                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.6.7", ContextMenuStrip = trayMenu };
                 tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) Dispatcher.BeginInvoke(new Action(RestoreFromTray)); };
             } catch { }
         }

@@ -25,7 +25,9 @@ namespace MateLite.UI {
         TextBlock mateSummaryText, vtsSummaryText, sysSummaryText;
         TextBlock mateDebugText, vtsDebugText, obsDebugText;
         Border mateDebugWell, vtsDebugWell, obsDebugWell;
-        Button gameModeBtn;
+        Border feedbackBanner;
+        TextBlock feedbackIcon, feedbackTitle, feedbackDetail;
+        Button restoreAllBtn, gameModeBtn;
         ComboBox camResBox;
         bool loading;
 
@@ -49,11 +51,11 @@ namespace MateLite.UI {
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var refreshBtn = Theme.ActionButton("刷新", Theme.CardBg, Theme.InkSoft, RefreshAudits, 14, 9);
             refreshBtn.Margin = new Thickness(0, 0, 10, 0);
-            var restoreAll = Theme.ActionButton("一键还原", Theme.AmberSoft, Theme.Amber, RestoreEverything, 16, 9);
-            restoreAll.Margin = new Thickness(0, 0, 10, 0);
+            restoreAllBtn = Theme.ActionButton("一键恢复默认", Theme.AmberSoft, Theme.Amber, RestoreEverything, 16, 9);
+            restoreAllBtn.Margin = new Thickness(0, 0, 10, 0);
             var applyAll = Theme.PrimaryButton("一键应用推荐优化", ApplyEverything, 18, 9);
             btns.Children.Add(refreshBtn);
-            btns.Children.Add(restoreAll);
+            btns.Children.Add(restoreAllBtn);
             btns.Children.Add(applyAll);
             DockPanel.SetDock(btns, Dock.Right);
             top.Children.Add(btns);
@@ -95,6 +97,40 @@ namespace MateLite.UI {
                 Padding = new Thickness(4)
             };
             topChrome.Children.Add(segTrack);
+
+            // Prominent persistent operation feedback banner (stays visible until next action or manual dismiss!)
+            var fbDock = new DockPanel();
+            var closeFb = Theme.ActionButton("关闭", Theme.WellBg, Theme.Muted, () => { feedbackBanner.Visibility = Visibility.Collapsed; }, 10, 4);
+            closeFb.FontSize = 12;
+            closeFb.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(closeFb, Dock.Right);
+            fbDock.Children.Add(closeFb);
+
+            var fbLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            feedbackIcon = Theme.Glyph(0xE73E, Theme.Emerald, 16);
+            feedbackIcon.Margin = new Thickness(0, 0, 12, 0);
+            fbLeft.Children.Add(feedbackIcon);
+            var fbTexts = new StackPanel();
+            feedbackTitle = Theme.Text("", 14, Theme.Emerald, true);
+            feedbackDetail = Theme.Text("", 13, Theme.InkSoft);
+            feedbackDetail.Margin = new Thickness(0, 2, 0, 0);
+            fbTexts.Children.Add(feedbackTitle);
+            fbTexts.Children.Add(feedbackDetail);
+            fbLeft.Children.Add(fbTexts);
+            fbDock.Children.Add(fbLeft);
+
+            feedbackBanner = new Border {
+                Child = fbDock,
+                Background = Theme.Brush(Theme.EmeraldSoft),
+                BorderBrush = Theme.Brush(Theme.Emerald),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(16, 11, 16, 11),
+                Margin = new Thickness(0, 12, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            topChrome.Children.Add(feedbackBanner);
+
             Grid.SetRow(topChrome, 0);
             Root.Children.Add(topChrome);
 
@@ -178,12 +214,8 @@ namespace MateLite.UI {
                 host.Config.DisableVtsGpuPriority, v => SavePolicy(c => c.DisableVtsGpuPriority = v), out dummy));
             c3.Children.Add(Theme.CleanSettingRow(
                 "降低面捕摄像头输入分辨率",
-                "仅在高于目标值时向下降低分辨率（720p / 480p），绝不拉宽竖屏画面。",
+                "保持你原有的 NVIDIA RTX / OpenSeeFace 面捕引擎不变，仅将高分辨率摄像头输入下调至 720p/480p。",
                 host.Config.DownscaleVtsWebcam, v => SavePolicy(c => c.DownscaleVtsWebcam = v), out dummy));
-            c3.Children.Add(Theme.CleanSettingRow(
-                "适度下调面部追踪档位（6 档 → 4 档）",
-                "降低面捕计算负载，建议应用后核对眨眼与口型灵敏度。",
-                host.Config.LowerVtsTrackingQuality, v => SavePolicy(c => c.LowerVtsTrackingQuality = v), out dummy));
             c3.Children.Add(Theme.CleanSettingRow(
                 "压缩闲置模型遮罩显存（8K → 4K）",
                 "仅当日志确认模型遮罩数 ≤ 64 时才安全压缩；无日志时自动跳过。",
@@ -355,21 +387,33 @@ namespace MateLite.UI {
 
                 var v = VtsOptimizer.Inspect();
                 var unityWin = SystemTuner.InspectVtsUnityWindow();
+                string trackLabel = VtsOptimizer.FormatTrackingQuality(v.TrackingQuality);
                 vtsSummaryText.Text = v.Installed
-                    ? string.Format("当前窗口：{0} · 面捕输入 {1} · 显卡高优先{2}",
-                        unityWin.Summary, v.WebcamRes,
+                    ? string.Format("当前窗口：{0} · 面捕：{1} ({2}) · 显卡高优先{3}",
+                        unityWin.Summary, trackLabel, v.WebcamRes,
                         !v.SetGpuPriority.HasValue ? "未知" : (v.SetGpuPriority.Value ? "已开" : "已关"))
                     : "未检测到 VTube Studio（不使用 Live2D 无需关注）。";
                 string maskPeak = v.ObservedMaxMasks < 0 ? "无日志" : v.ObservedMaxMasks.ToString();
                 vtsDebugText.Text = v.Installed
-                    ? string.Format("面捕帧率 {0} ({1}) · 配置文件窗口 {2} · 遮罩 {3} (峰值 {4}) · Spout2 {5}{6}",
-                        v.WebcamFps, v.TrackingQuality,
+                    ? string.Format("面捕帧率 {0} ({1} / {2}) · 配置文件窗口 {3} · 遮罩 {4} (峰值 {5}) · Spout2 {6}{7}",
+                        v.WebcamFps, trackLabel, v.TrackingQuality,
                         v.WindowResX > 0 && v.WindowResY > 0 ? (v.WindowResX + "×" + v.WindowResY) : "未知",
                         v.MaskRes > 0 && v.MaskCount > 0 ? (v.MaskRes + "/" + v.MaskCount) : "未知",
                         maskPeak,
                         !v.SpoutOn.HasValue ? "未知" : (v.SpoutOn.Value ? "开" : "关"),
                         string.IsNullOrEmpty(v.AuditWarning) ? "" : "\n⚠ " + v.AuditWarning)
                     : "无 VTS 配置信息";
+
+                int layers = BackupStore.CountActiveUndoLayers(AppPaths.MateAppData, AppPaths.FindVtsStreamingAssets());
+                if (layers > 0) {
+                    restoreAllBtn.Content = "一键恢复默认 (" + layers + ")";
+                    restoreAllBtn.Background = Theme.Brush(Theme.AmberSoft);
+                    restoreAllBtn.Foreground = Theme.Brush(Theme.Amber);
+                } else {
+                    restoreAllBtn.Content = "已是默认状态";
+                    restoreAllBtn.Background = Theme.Brush(Theme.CardBg);
+                    restoreAllBtn.Foreground = Theme.Brush(Theme.Subtle);
+                }
 
                 var s = SystemTuner.Inspect();
                 sysSummaryText.Text = string.Format("Windows 游戏模式：{0}\n硬件加速 GPU 计划：{1} · 电源计划：{2}",
@@ -388,28 +432,40 @@ namespace MateLite.UI {
             } finally { loading = false; }
         }
 
-        void ApplyMateOnly() { string msg = MateOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("伴侣配置操作完成", msg, false); }
-        void RestoreMateOnly() { string msg = MateOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("伴侣配置还原完成", msg, false); }
-        void ApplyVtsOnly() { string msg = VtsOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("VTS 配置操作完成", msg, false); }
-        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); host.ShowToast("VTS 配置还原完成", msg, false); }
+        void ShowFeedback(string title, string detail, bool warning) {
+            feedbackIcon.Text = char.ConvertFromUtf32(warning ? 0xE7BA : 0xE73E);
+            feedbackIcon.Foreground = Theme.Brush(warning ? Theme.Amber : Theme.Emerald);
+            feedbackTitle.Text = title;
+            feedbackTitle.Foreground = Theme.Brush(warning ? Theme.Amber : Theme.Emerald);
+            feedbackDetail.Text = detail;
+            feedbackBanner.Background = Theme.Brush(warning ? Theme.AmberSoft : Theme.EmeraldSoft);
+            feedbackBanner.BorderBrush = Theme.Brush(warning ? Theme.Amber : Theme.Emerald);
+            feedbackBanner.Visibility = Visibility.Visible;
+            host.ShowToast(title, detail, warning);
+        }
+
+        void ApplyMateOnly() { string msg = MateOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); ShowFeedback("伴侣配置操作完成", msg, false); }
+        void RestoreMateOnly() { string msg = MateOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); ShowFeedback("伴侣配置还原完成", msg, false); }
+        void ApplyVtsOnly() { string msg = VtsOptimizer.Apply(host.Config); RefreshAudits(); host.Home.RefreshCleanOverview(); ShowFeedback("VTS 配置操作完成", msg, false); }
+        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreLatest(); RefreshAudits(); host.Home.RefreshCleanOverview(); ShowFeedback("VTS 配置还原完成", msg, false); }
         void ToggleGameMode() {
             bool cur = SystemTuner.ReadGameMode();
             SystemTuner.SetGameMode(!cur, true);
             RefreshAudits();
             host.Home.RefreshCleanOverview();
-            host.ShowToast("系统设置已更新", !cur ? "已开启 Windows 游戏模式（已记录原注册表状态）。" : "已关闭 Windows 游戏模式。", false);
+            ShowFeedback("系统设置已更新", !cur ? "已开启 Windows 游戏模式（已记录原注册表状态）。" : "已关闭 Windows 游戏模式。", false);
         }
         void ApplyEverything() {
             string msg = BatchOptimizer.ApplyAll(host.Config);
             RefreshAudits();
             host.Home.RefreshCleanOverview();
-            host.ShowToast("批量优化执行完成", msg, false);
+            ShowFeedback("批量优化已生效", msg, false);
         }
         void RestoreEverything() {
-            string msg = BatchOptimizer.RestoreAll();
+            string msg = BatchOptimizer.RestoreAllToInitial();
             RefreshAudits();
             host.Home.RefreshCleanOverview();
-            host.ShowToast("还原操作执行完成", msg, false);
+            ShowFeedback("已执行彻底恢复默认", msg, false);
         }
     }
 }

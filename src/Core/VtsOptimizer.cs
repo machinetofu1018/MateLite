@@ -49,7 +49,15 @@ namespace MateLite.Core {
         }
 
         public static bool IsVtsRunning() {
-            return AppPaths.IsProcessRunning("VTube Studio", "ExpressionApp");
+            return AppPaths.IsProcessRunning("VTube Studio", "ExpressionApp", "facetracker");
+        }
+
+        public static string FormatTrackingQuality(string raw) {
+            if (string.IsNullOrEmpty(raw) || raw == "未知") return "未知";
+            if (raw == "Level_6") return "NVIDIA Broadcast (RTX)";
+            if (raw == "Level_7") return "NVIDIA Broadcast V3";
+            if (raw.StartsWith("Level_")) return "OpenSeeFace " + raw.Replace("Level_", "档位 ");
+            return raw;
         }
 
         static JavaScriptSerializer NewJson() {
@@ -180,12 +188,7 @@ namespace MateLite.Core {
                 }
             }
 
-            if (cfg.LowerVtsTrackingQuality) {
-                var qEntry = GetUniqueTypedEntry(idx, "StringData", "Config_Webcam_Tracking_Quality");
-                if (qEntry != null && qEntry["Value"] is string && (string)qEntry["Value"] == "Level_6") {
-                    qEntry["Value"] = "Level_4"; dirty = true; changes.Add("追踪档位 Level_6→Level_4");
-                }
-            }
+            // Note: Level_6 is NVIDIA Broadcast RTX face tracking — NEVER downgrade Level_6 to CPU OpenSeeFace Level_4!
 
             if (cfg.LimitVtsWindow720p) {
                 var ex = GetUniqueTypedEntry(idx, "IntData", "Config_SetWindowResX");
@@ -425,6 +428,56 @@ namespace MateLite.Core {
             if (vtsNotes.Count > 0) summary.Add("VTS：" + string.Join("、", vtsNotes));
             if (needGameMode) summary.Add("已开启 Windows 游戏模式");
             return string.Join(" | ", summary);
+        }
+
+        /// <summary>
+        /// Restores ALL active backup layers in strict reverse GlobalSeq order until original baseline is reached (fixes multi-layer restore confusion!).
+        /// </summary>
+        public static string RestoreAllToInitial() {
+            string curMateRoot = AppPaths.MateAppData;
+            string curVtsSa = AppPaths.FindVtsStreamingAssets();
+
+            // Pre-check running apps once before touching anything
+            if (BackupStore.CountActiveUndoLayers(curMateRoot, curVtsSa) == 0)
+                return "当前已是最初默认状态，没有待还原的备份。";
+
+            if (MateOptimizer.IsMateRunning())
+                throw new Exception("请先完全退出「抖音直播伴侣」，再执行一键彻底还原。");
+            if (!string.IsNullOrEmpty(curVtsSa) && VtsOptimizer.IsVtsRunning())
+                throw new Exception("请先完全退出「VTube Studio（含面捕进程）」，再执行一键彻底还原。");
+
+            var steps = new List<string>();
+            for (int guard = 0; guard < 32; guard++) {
+                string batchFile;
+                Dictionary<string, object> rawBatchDict;
+                var batch = BackupStore.LoadLatestActionableUnifiedBatch(out batchFile, out rawBatchDict);
+                long batchSeq = batch != null ? batch.GlobalSeq : -1;
+                long mateSeq = BackupStore.GetLatestStandaloneGlobalSeq(MateOptimizer.Scope, curMateRoot);
+                long vtsSeq = !string.IsNullOrEmpty(curVtsSa) ? BackupStore.GetLatestStandaloneGlobalSeq(VtsOptimizer.Scope, curVtsSa) : -1;
+                long gmSeq = SystemTuner.HasStandaloneGameModeBackupNewerThan(-1) ? SystemTuner.ReadStandaloneGameModeGlobalSeqFloor() : -1;
+
+                long topSeq = Math.Max(Math.Max(batchSeq, mateSeq), Math.Max(vtsSeq, gmSeq));
+                if (topSeq < 0) break;
+
+                if (batch != null && batchSeq >= mateSeq && batchSeq >= vtsSeq && batchSeq >= gmSeq) {
+                    steps.Add(RestoreAll());
+                } else if (vtsSeq >= mateSeq && vtsSeq >= gmSeq && vtsSeq >= 0) {
+                    var vr = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa);
+                    var vp = new List<string>();
+                    if (vr.FilesRestored > 0) vp.Add("VTS 配置");
+                    if (vr.VtsWindowRestored) vp.Add("VTS 原始窗口/2K 全屏");
+                    if (vp.Count > 0) steps.Add(string.Join(" + ", vp));
+                } else if (mateSeq >= gmSeq && mateSeq >= 0) {
+                    var mr = BackupStore.RestoreLatestSnapshot(MateOptimizer.Scope, curMateRoot);
+                    if (mr.FilesRestored > 0) steps.Add("伴侣 " + mr.FilesRestored + " 个原文件");
+                } else if (gmSeq >= 0) {
+                    if (SystemTuner.RestoreGameModeBackup()) steps.Add("Windows 游戏模式");
+                } else {
+                    break;
+                }
+            }
+            if (steps.Count == 0) return "当前已是最初默认状态，没有待还原的备份。";
+            return string.Format("已彻底还原全部 {0} 层历史变更至最初默认：{1}", steps.Count, string.Join(" → ", steps));
         }
 
         public static string RestoreAll() {

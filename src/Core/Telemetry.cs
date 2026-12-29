@@ -185,7 +185,7 @@ namespace MateLite.Core {
                 new ComponentMetrics { Key = "mate_ui", Name = "伴侣界面 (Electron)" },
                 new ComponentMetrics { Key = "media_sdk", Name = "采集合成 (MediaSDK)" },
                 new ComponentMetrics { Key = "vts", Name = "Live2D (VTube Studio)" },
-                new ComponentMetrics { Key = "face", Name = "NVIDIA 面捕" },
+                new ComponentMetrics { Key = "face", Name = "面部追踪 (RTX/OpenSeeFace)" },
                 new ComponentMetrics { Key = "obs", Name = "OBS Studio" },
                 new ComponentMetrics { Key = "game", Name = string.IsNullOrEmpty(gameProcess) ? "目标游戏" : "游戏 (" + gameProcess + ")" },
                 new ComponentMetrics { Key = "tool", Name = "伴侣轻跑自身" }
@@ -204,7 +204,8 @@ namespace MateLite.Core {
                         if (string.Equals(n, "直播伴侣", StringComparison.OrdinalIgnoreCase)) key = "mate_ui";
                         else if (string.Equals(n, "MediaSDK_Server", StringComparison.OrdinalIgnoreCase)) key = "media_sdk";
                         else if (includeLive2D && string.Equals(n, "VTube Studio", StringComparison.OrdinalIgnoreCase)) key = "vts";
-                        else if (includeLive2D && string.Equals(n, "ExpressionApp", StringComparison.OrdinalIgnoreCase)) key = "face";
+                        else if (includeLive2D && (string.Equals(n, "ExpressionApp", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(n, "facetracker", StringComparison.OrdinalIgnoreCase))) key = "face";
                         else if (string.Equals(n, "obs64", StringComparison.OrdinalIgnoreCase) || string.Equals(n, "obs-browser-page", StringComparison.OrdinalIgnoreCase)) key = "obs";
                         else if (!string.IsNullOrEmpty(gameProcess) && string.Equals(n, gameProcess, StringComparison.OrdinalIgnoreCase)) key = "game";
                         else if (p.Id == selfPid) key = "tool";
@@ -518,7 +519,7 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), new UTF8Encoding(false));
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 0.6.6 预览版  ·  60 秒验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6.7 预览版  ·  60 秒验证报告");
             sb.AppendLine("==============================================");
             sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（含混跑）" : (summary.HadStreamAppSwitch ? "（期间有程序切换/退出）" : "")) + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
             sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  CPU 覆盖率：{3:F0}%  |  GPU 3D 覆盖率：{4:F0}%",

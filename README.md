@@ -1,6 +1,6 @@
-# 伴侣轻跑 · MateLite 0.6.6 预览版
+# 伴侣轻跑 · MateLite 0.6.7 预览版
 
-![版本](https://img.shields.io/badge/preview-0.6.6-38bdf8) ![平台](https://img.shields.io/badge/Windows-x64-0078d4) ![技术栈](https://img.shields.io/badge/C%23-WPF-6366f1) ![协议](https://img.shields.io/badge/license-MIT-10b981)
+![版本](https://img.shields.io/badge/preview-0.6.7-38bdf8) ![平台](https://img.shields.io/badge/Windows-x64-0078d4) ![技术栈](https://img.shields.io/badge/C%23-WPF-6366f1) ![协议](https://img.shields.io/badge/license-MIT-10b981)
 
 **伴侣轻跑（MateLite 0.6 预览版）** 是一款面向抖音游戏主播与 Live2D 主播的轻量开源 Windows 性能优化工具。  
 针对抖音无法直接使用 OBS 推流、而官方「抖音直播伴侣」因 Electron 多进程空转、常驻特效合成、高复杂度 NVENC 预设以及 VTS/面捕争抢核心与显卡导致的掉帧卡顿问题，MateLite 0.6 从**硬件核心隔离、伴侣编码/合成瘦身、Live2D 全链路降载、系统调度体检**四个维度真正释放电脑性能，让直播伴侣更接近 OBS 的流畅手感。
