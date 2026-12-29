@@ -417,8 +417,12 @@ namespace MateLite.Core {
             if (pid <= 0) return;
             try {
                 if (view == null) {
-                    map = MemoryMappedFile.OpenExisting("RTSSSharedMemoryV2", MemoryMappedFileRights.Read);
-                    view = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                    try {
+                        map = MemoryMappedFile.OpenExisting("RTSSSharedMemoryV2", MemoryMappedFileRights.Read);
+                        view = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                    } catch (FileNotFoundException) {
+                        return; // RTSS is simply not running — do NOT count as a ring buffer reset!
+                    }
                 }
                 if (view.Capacity < 24) { Dispose(); return; }
                 uint magic = view.ReadUInt32(0);
