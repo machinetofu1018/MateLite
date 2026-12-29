@@ -9,36 +9,36 @@ using System.Windows.Shapes;
 
 namespace MateLite.UI {
     public static class Theme {
-        // Obsidian Slate + Electric Cyan / Emerald precision dark palette
-        public const string Bg = "#0B0E14";
-        public const string SidebarBg = "#0E121B";
-        public const string CardBg = "#131824";
-        public const string CardAltBg = "#181F2E";
-        public const string WellBg = "#0F141F";
-        public const string BorderHex = "#20293C";
-        public const string BorderSoft = "#1A2233";
+        // Refined Obsidian Charcoal + Luminous Sky / Mint Emerald flagship dark palette
+        public const string Bg = "#0D0F14";
+        public const string SidebarBg = "#11141B";
+        public const string CardBg = "#161A23";
+        public const string CardAltBg = "#1E2432";
+        public const string WellBg = "#12161F";
+        public const string BorderHex = "#242C3D";
+        public const string BorderSoft = "#1D2332";
 
         public const string Ink = "#F8FAFC";
-        public const string InkSoft = "#CBD5E1";
-        public const string Muted = "#8B9BB4";
-        public const string Subtle = "#5D6B82";
+        public const string InkSoft = "#D6DEE9";
+        public const string Muted = "#9AA6B8";
+        public const string Subtle = "#6B788E";
 
         public const string Cyan = "#38BDF8";
         public const string CyanDeep = "#0EA5E9";
-        public const string CyanInk = "#061522";
-        public const string CyanSoft = "#11283B";
+        public const string CyanInk = "#051420";
+        public const string CyanSoft = "#12293C";
 
         public const string Indigo = "#818CF8";
-        public const string IndigoSoft = "#1D2040";
+        public const string IndigoSoft = "#1E2242";
 
-        public const string Emerald = "#10B981";
-        public const string EmeraldSoft = "#0E2D26";
+        public const string Emerald = "#34D399";
+        public const string EmeraldSoft = "#102C24";
 
-        public const string Amber = "#F59E0B";
-        public const string AmberSoft = "#322411";
+        public const string Amber = "#FBBF24";
+        public const string AmberSoft = "#302411";
 
-        public const string Rose = "#F43F5E";
-        public const string RoseSoft = "#331420";
+        public const string Rose = "#FB7185";
+        public const string RoseSoft = "#341622";
 
         public static SolidColorBrush Brush(string hex) {
             var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
@@ -83,23 +83,59 @@ namespace MateLite.UI {
             };
         }
 
-        public static Border Card(UIElement child, double padX = 20, double padY = 16, string bg = CardBg, string border = BorderHex) {
+        public static Border Card(UIElement child, double padX = 22, double padY = 18, string bg = CardBg, string border = BorderSoft) {
             return new Border {
                 Child = child,
                 Background = Brush(bg),
                 BorderBrush = Brush(border),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
+                CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(padX, padY, padX, padY),
                 Margin = new Thickness(0, 0, 0, 14)
             };
         }
 
-        public static Border Pill(string text, string bgHex, string fgHex, double fontSize = 11.5) {
+        public static Button ClickableCard(UIElement child, Action onClick, double padX = 20, double padY = 18) {
+            var btn = new Button {
+                Content = child,
+                Background = Brush(CardBg),
+                BorderBrush = Brush(BorderSoft),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(padX, padY, padX, padY),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
+                Cursor = Cursors.Hand,
+                Template = BuildClickableCardTemplate()
+            };
+            WireClick(btn, onClick);
+            return btn;
+        }
+
+        static ControlTemplate BuildClickableCardTemplate() {
+            var tpl = new ControlTemplate(typeof(Button));
+            var bd = new FrameworkElementFactory(typeof(Border));
+            bd.Name = "CardBd";
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+
+            var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, Brush(CardAltBg), "CardBd"));
+            hover.Setters.Add(new Setter(Border.BorderBrushProperty, Brush("#32425D"), "CardBd"));
+            tpl.Triggers.Add(hover);
+            return tpl;
+        }
+
+        public static Border Pill(string text, string bgHex, string fgHex, double fontSize = 12) {
             return new Border {
                 Background = Brush(bgHex),
                 CornerRadius = new CornerRadius(99),
-                Padding = new Thickness(10, 3, 10, 3),
+                Padding = new Thickness(12, 5, 12, 5),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock {
                     Text = text,
@@ -110,34 +146,34 @@ namespace MateLite.UI {
             };
         }
 
-        public static Button PrimaryButton(string label, Action onClick, double padX = 20, double padY = 10) {
+        public static Button PrimaryButton(string label, Action onClick, double padX = 22, double padY = 11) {
             var btn = new Button {
                 Content = label,
                 Foreground = Brush(CyanInk),
                 Background = Grad("#38BDF8", "#60A5FA", 15),
                 BorderThickness = new Thickness(0),
-                FontSize = 13.5,
+                FontSize = 14.5,
                 FontWeight = FontWeights.Bold,
                 Padding = new Thickness(padX, padY, padX, padY),
                 Cursor = Cursors.Hand,
-                Template = BuildButtonTemplate(9)
+                Template = BuildButtonTemplate(10)
             };
             WireClick(btn, onClick);
             return btn;
         }
 
-        public static Button ActionButton(string label, string bgHex, string fgHex, Action onClick, double padX = 14, double padY = 7) {
+        public static Button ActionButton(string label, string bgHex, string fgHex, Action onClick, double padX = 16, double padY = 8) {
             var btn = new Button {
                 Content = label,
                 Foreground = Brush(fgHex),
                 Background = Brush(bgHex),
                 BorderBrush = Brush(BorderHex),
                 BorderThickness = new Thickness(1),
-                FontSize = 12.5,
+                FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Padding = new Thickness(padX, padY, padX, padY),
                 Cursor = Cursors.Hand,
-                Template = BuildButtonTemplate(8)
+                Template = BuildButtonTemplate(9)
             };
             WireClick(btn, onClick);
             return btn;
@@ -159,7 +195,7 @@ namespace MateLite.UI {
                 Content = label,
                 IsChecked = isChecked,
                 Foreground = Brush(Ink),
-                FontSize = 13,
+                FontSize = 14,
                 Cursor = Cursors.Hand,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Template = BuildSwitchTemplate()
@@ -172,40 +208,35 @@ namespace MateLite.UI {
         }
 
         /// <summary>
-        /// Setting row with title, subtitle, impact tag pill, and right-aligned pill toggle switch.
+        /// Clean divider-separated setting row (no box-in-box clutter, comfortable 2K font sizes).
         /// </summary>
-        public static Border SettingRow(string title, string subtitle, string tagText, string tagBg, string tagFg, bool isChecked, Action<bool> onChanged, out CheckBox toggle) {
+        public static Border CleanSettingRow(string title, string subtitle, bool isChecked, Action<bool> onChanged, out CheckBox toggle, bool isLast = false) {
             var dock = new DockPanel();
             toggle = Switch("", isChecked, onChanged);
             toggle.VerticalAlignment = VerticalAlignment.Center;
             DockPanel.SetDock(toggle, Dock.Right);
             dock.Children.Add(toggle);
 
-            var left = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(Text(title, 13.5, Ink, true));
-            if (!string.IsNullOrEmpty(tagText)) {
-                var pill = Pill(tagText, tagBg, tagFg, 11);
-                pill.Margin = new Thickness(8, 0, 0, 0);
-                head.Children.Add(pill);
-            }
-            left.Children.Add(head);
+            var left = new StackPanel { Margin = new Thickness(0, 0, 20, 0), VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(Text(title, 15, Ink, true));
             if (!string.IsNullOrEmpty(subtitle)) {
-                var sub = Text(subtitle, 12, Muted);
-                sub.Margin = new Thickness(0, 3, 0, 0);
+                var sub = Text(subtitle, 13, Muted);
+                sub.Margin = new Thickness(0, 4, 0, 0);
                 left.Children.Add(sub);
             }
             dock.Children.Add(left);
 
             return new Border {
                 Child = dock,
-                Background = Brush(WellBg),
+                Background = Brushes.Transparent,
                 BorderBrush = Brush(BorderSoft),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(14, 10, 14, 10),
-                Margin = new Thickness(0, 0, 0, 8)
+                BorderThickness = new Thickness(0, 0, 0, isLast ? 0 : 1),
+                Padding = new Thickness(2, 14, 2, 14)
             };
+        }
+
+        public static Border SettingRow(string title, string subtitle, string tagText, string tagBg, string tagFg, bool isChecked, Action<bool> onChanged, out CheckBox toggle) {
+            return CleanSettingRow(title, subtitle, isChecked, onChanged, out toggle, false);
         }
 
         public static ScrollViewer DarkScroll(UIElement content) {
@@ -222,9 +253,9 @@ namespace MateLite.UI {
         public static ComboBox DarkComboBox(double width) {
             var cb = new ComboBox {
                 Width = width,
-                FontSize = 13,
+                FontSize = 14,
                 Foreground = Brush(Ink),
-                Background = Brush(WellBg),
+                Background = Brush(CardBg),
                 BorderBrush = Brush(BorderHex),
                 BorderThickness = new Thickness(1),
                 VerticalContentAlignment = VerticalAlignment.Center,
@@ -273,19 +304,19 @@ namespace MateLite.UI {
 
             var track = new FrameworkElementFactory(typeof(Border));
             track.Name = "Track";
-            track.SetValue(FrameworkElement.WidthProperty, 38.0);
-            track.SetValue(FrameworkElement.HeightProperty, 21.0);
-            track.SetValue(Border.CornerRadiusProperty, new CornerRadius(10.5));
-            track.SetValue(Border.BackgroundProperty, Brush("#253047"));
-            track.SetValue(Border.BorderBrushProperty, Brush("#33415C"));
+            track.SetValue(FrameworkElement.WidthProperty, 42.0);
+            track.SetValue(FrameworkElement.HeightProperty, 23.0);
+            track.SetValue(Border.CornerRadiusProperty, new CornerRadius(11.5));
+            track.SetValue(Border.BackgroundProperty, Brush("#283142"));
+            track.SetValue(Border.BorderBrushProperty, Brush("#344056"));
             track.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             track.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 
             var thumb = new FrameworkElementFactory(typeof(Ellipse));
             thumb.Name = "Thumb";
-            thumb.SetValue(FrameworkElement.WidthProperty, 15.0);
-            thumb.SetValue(FrameworkElement.HeightProperty, 15.0);
-            thumb.SetValue(Shape.FillProperty, Brush("#94A3B8"));
+            thumb.SetValue(FrameworkElement.WidthProperty, 17.0);
+            thumb.SetValue(FrameworkElement.HeightProperty, 17.0);
+            thumb.SetValue(Shape.FillProperty, Brush("#CBD5E1"));
             thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
             thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(2.5, 0, 2.5, 0));

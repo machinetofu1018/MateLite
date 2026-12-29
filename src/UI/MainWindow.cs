@@ -14,7 +14,7 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.5 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.6 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
@@ -40,9 +40,8 @@ namespace MateLite.UI {
         readonly Button[] navButtons = new Button[3];
         readonly TextBlock[] navIcons = new TextBlock[3];
         readonly TextBlock[] navLabels = new TextBlock[3];
-        readonly Border[] navIndicators = new Border[3];
         Ellipse sidebarDot;
-        TextBlock sidebarStatus, debugSubText, toastTitle, toastBody;
+        TextBlock sidebarStatus, toastTitle, toastBody;
         CheckBox debugModeSwitch;
         Border toastCard;
         DispatcherTimer toastTimer;
@@ -70,13 +69,13 @@ namespace MateLite.UI {
             UseLayoutRounding = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Width = Math.Min(1180, SystemParameters.WorkArea.Width * 0.92);
-            Height = Math.Min(840, SystemParameters.WorkArea.Height * 0.90);
+            Width = Math.Min(1160, SystemParameters.WorkArea.Width * 0.90);
+            Height = Math.Min(820, SystemParameters.WorkArea.Height * 0.88);
             MinWidth = 960;
             MinHeight = 640;
 
             WindowChrome.SetWindowChrome(this, new WindowChrome {
-                CaptionHeight = 44,
+                CaptionHeight = 46,
                 CornerRadius = new CornerRadius(0),
                 GlassFrameThickness = new Thickness(0),
                 ResizeBorderThickness = new Thickness(6)
@@ -119,112 +118,86 @@ namespace MateLite.UI {
 
         void BuildLayout() {
             var rootGrid = new Grid { Background = Theme.Brush(Theme.Bg) };
-            rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(228) });
+            rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(238) });
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // Left Sidebar
+            // Left Sidebar — calm, airy, borderless sections
             var sidebarBorder = new Border {
                 Background = Theme.Brush(Theme.SidebarBg),
                 BorderBrush = Theme.Brush(Theme.BorderSoft),
                 BorderThickness = new Thickness(0, 0, 1, 0)
             };
-            var sideDock = new DockPanel { Margin = new Thickness(14, 18, 14, 16) };
+            var sideDock = new DockPanel { Margin = new Thickness(16, 22, 16, 20) };
 
-            // Geometric brand mark
-            var brand = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 2, 0, 26) };
+            // Brand Lockup
+            var brand = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 0, 32) };
             var logoBox = new Border {
-                Width = 34, Height = 34,
-                CornerRadius = new CornerRadius(9),
-                Background = Theme.Grad("#0EA5E9", "#6366F1", 45),
-                Margin = new Thickness(0, 0, 11, 0),
-                Child = Theme.Glyph(0xE945, "#FFFFFF", 16)
+                Width = 38, Height = 38,
+                CornerRadius = new CornerRadius(11),
+                Background = Theme.Grad("#38BDF8", "#6366F1", 45),
+                Margin = new Thickness(0, 0, 12, 0),
+                Child = Theme.Glyph(0xE945, "#FFFFFF", 18)
             };
             brand.Children.Add(logoBox);
             var bt = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            bt.Children.Add(Theme.Text("伴侣轻跑", 15.5, Theme.Ink, true));
+            bt.Children.Add(Theme.Text("伴侣轻跑", 17.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
-            verRow.Children.Add(Theme.Mono("MATELITE", 10, Theme.Cyan, true));
-            var vPill = Theme.Pill("0.6.5 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
-            vPill.Margin = new Thickness(6, 0, 0, 0);
-            vPill.Padding = new Thickness(6, 1, 6, 1);
+            verRow.Children.Add(Theme.Text("MateLite", 12, Theme.Subtle, true));
+            var vPill = Theme.Pill("0.6.6", Theme.CyanSoft, Theme.Cyan, 11);
+            vPill.Margin = new Thickness(7, 0, 0, 0);
+            vPill.Padding = new Thickness(7, 1, 7, 1);
             verRow.Children.Add(vPill);
             bt.Children.Add(verRow);
             brand.Children.Add(bt);
             DockPanel.SetDock(brand, Dock.Top);
             sideDock.Children.Add(brand);
 
-            // Bottom area: Debug Mode Switch Card + Isolation Status Card
-            var bottomStack = new StackPanel();
+            // Bottom Minimal Area (Hairline divider + Debug toggle + Quiet status)
+            var bottomStack = new StackPanel { Margin = new Thickness(6, 0, 6, 0) };
+            bottomStack.Children.Add(new Border { Height = 1, Background = Theme.Brush(Theme.BorderSoft), Margin = new Thickness(0, 0, 0, 14) });
 
-            var dbgBox = new StackPanel();
-            var dbgHead = new DockPanel();
+            var dbgRow = new DockPanel { Margin = new Thickness(2, 0, 2, 14) };
             debugModeSwitch = Theme.Switch("", Config.DebugMode, v => {
                 if (updatingDebugSwitch) return;
                 SetDebugMode(v, true);
             });
             DockPanel.SetDock(debugModeSwitch, Dock.Right);
-            dbgHead.Children.Add(debugModeSwitch);
-            dbgHead.Children.Add(Theme.Text("调试与评测模式", 12, Theme.InkSoft, true));
-            dbgBox.Children.Add(dbgHead);
-            debugSubText = Theme.Text("已关闭 · 零监控采样开销", 10.5, Theme.Subtle);
-            debugSubText.Margin = new Thickness(0, 4, 0, 0);
-            dbgBox.Children.Add(debugSubText);
-            var dbgCard = Theme.Card(dbgBox, 12, 9, Theme.WellBg, Theme.BorderSoft);
-            dbgCard.Margin = new Thickness(0, 0, 0, 8);
-            bottomStack.Children.Add(dbgCard);
+            dbgRow.Children.Add(debugModeSwitch);
+            dbgRow.Children.Add(Theme.Text("调试模式", 14, Theme.InkSoft, true));
+            bottomStack.Children.Add(dbgRow);
 
-            var footer = new StackPanel();
-            var fHead = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            sidebarDot = new Ellipse { Width = 7, Height = 7, Fill = Theme.Brush(Theme.Subtle), Margin = new Thickness(0, 0, 7, 0) };
-            sidebarStatus = Theme.Text("核心隔离待机", 12, Theme.InkSoft, true);
-            fHead.Children.Add(sidebarDot);
-            fHead.Children.Add(sidebarStatus);
-            footer.Children.Add(fHead);
-
-            string verDir;
-            string mateVer = AppPaths.FindMateActiveVersion(out verDir);
-            var verNote = Theme.Mono("伴侣 " + (string.IsNullOrEmpty(mateVer) ? "未检测到" : mateVer), 10.5, Theme.Subtle);
-            verNote.Margin = new Thickness(0, 5, 0, 0);
-            footer.Children.Add(verNote);
-            var footerCard = Theme.Card(footer, 12, 10, Theme.WellBg, Theme.BorderSoft);
-            footerCard.Margin = new Thickness(0);
-            bottomStack.Children.Add(footerCard);
+            var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0) };
+            sidebarDot = new Ellipse { Width = 8, Height = 8, Fill = Theme.Brush(Theme.Subtle), Margin = new Thickness(0, 0, 8, 0) };
+            sidebarStatus = Theme.Text("隔离待机", 13, Theme.Muted, true);
+            statusRow.Children.Add(sidebarDot);
+            statusRow.Children.Add(sidebarStatus);
+            bottomStack.Children.Add(statusRow);
 
             DockPanel.SetDock(bottomStack, Dock.Bottom);
             sideDock.Children.Add(bottomStack);
 
-            // Clean MDL2 vector nav items
+            // Navigation Pills (Generous 15px font, clean rounded fill)
             var navStack = new StackPanel();
-            var navLabel = Theme.Text("控制台", 11, Theme.Subtle, true);
-            navLabel.Margin = new Thickness(10, 0, 0, 8);
-            navStack.Children.Add(navLabel);
-
-            string[] labels = { "轻跑控制台", "核心优化配置", "60 秒收益验证" };
-            int[] glyphs = { 0xE9D9, 0xE9E9, 0xE9D2 };
+            string[] labels = { "轻跑控制台", "优化配置", "60 秒评测" };
+            int[] glyphs = { 0xE80F, 0xE713, 0xE9D2 };
             for (int i = 0; i < 3; i++) {
                 int idx = i;
-                var row = new DockPanel();
-                var ind = new Border { Width = 3, Height = 18, CornerRadius = new CornerRadius(1.5), Background = Brushes.Transparent, Margin = new Thickness(0, 0, 10, 0) };
-                navIndicators[i] = ind;
-                DockPanel.SetDock(ind, Dock.Left);
-                row.Children.Add(ind);
-
-                var ic = Theme.Glyph(glyphs[i], Theme.Muted, 14);
-                ic.Width = 20;
-                ic.Margin = new Thickness(0, 0, 9, 0);
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var ic = Theme.Glyph(glyphs[i], Theme.Muted, 16);
+                ic.Width = 22;
+                ic.Margin = new Thickness(0, 0, 12, 0);
                 navIcons[i] = ic;
-                DockPanel.SetDock(ic, Dock.Left);
                 row.Children.Add(ic);
 
-                var lbl = Theme.Text(labels[i], 13.5, Theme.InkSoft, true);
+                var lbl = Theme.Text(labels[i], 15, Theme.InkSoft, true);
                 navLabels[i] = lbl;
                 row.Children.Add(lbl);
 
                 var b = new Button {
                     Content = row,
                     HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    Padding = new Thickness(8, 10, 12, 10),
-                    Margin = new Thickness(0, 0, 0, 4),
+                    Padding = new Thickness(14, 12, 14, 12),
+                    Margin = new Thickness(0, 0, 0, 6),
                     Cursor = System.Windows.Input.Cursors.Hand,
                     BorderThickness = new Thickness(0),
                     Template = BuildNavTemplate()
@@ -240,15 +213,13 @@ namespace MateLite.UI {
 
             // Right Pane
             var rightGrid = new Grid { Background = Theme.Brush(Theme.Bg) };
-            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // Top Chrome Bar
+            // Minimal Top Chrome Bar
             var capBorder = new Border {
                 Background = Theme.Brush(Theme.Bg),
-                BorderBrush = Theme.Brush(Theme.BorderSoft),
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(24, 0, 10, 0)
+                Padding = new Thickness(32, 0, 12, 0)
             };
             var cap = new DockPanel();
             var winBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -259,12 +230,8 @@ namespace MateLite.UI {
             DockPanel.SetDock(winBtns, Dock.Right);
             cap.Children.Add(winBtns);
 
-            var capLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            capLeft.Children.Add(Theme.Mono(Topology.BrandName, 11.5, Theme.Muted));
-            var sep = Theme.Text("  /  ", 11.5, Theme.Subtle);
-            capLeft.Children.Add(sep);
-            capLeft.Children.Add(Theme.Text("低占用全链路直播加速引擎", 11.5, Theme.Subtle));
-            cap.Children.Add(capLeft);
+            string shortCpu = (Topology.BrandName ?? "").Replace(" 8-Core Processor", "").Replace(" 16-Core Processor", "").Replace(" Processor", "").Trim();
+            cap.Children.Add(Theme.Text(shortCpu, 12.5, Theme.Subtle));
             capBorder.Child = cap;
             Grid.SetRow(capBorder, 0);
             rightGrid.Children.Add(capBorder);
@@ -281,9 +248,9 @@ namespace MateLite.UI {
 
             // Floating Toast
             var toastStack = new StackPanel();
-            toastTitle = Theme.Text("", 13, Theme.Emerald, true);
-            toastBody = Theme.Text("", 12, Theme.InkSoft);
-            toastBody.Margin = new Thickness(0, 3, 0, 0);
+            toastTitle = Theme.Text("", 14, Theme.Emerald, true);
+            toastBody = Theme.Text("", 13, Theme.InkSoft);
+            toastBody.Margin = new Thickness(0, 4, 0, 0);
             toastStack.Children.Add(toastTitle);
             toastStack.Children.Add(toastBody);
             toastCard = new Border {
@@ -291,12 +258,12 @@ namespace MateLite.UI {
                 Background = Theme.Brush(Theme.CardAltBg),
                 BorderBrush = Theme.Brush(Theme.Emerald),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(16, 11, 16, 11),
-                MaxWidth = 460,
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(18, 13, 18, 13),
+                MaxWidth = 480,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 24, 20),
+                Margin = new Thickness(0, 0, 28, 24),
                 Visibility = Visibility.Collapsed,
                 Opacity = 0,
                 IsHitTestVisible = false
@@ -330,16 +297,12 @@ namespace MateLite.UI {
 
             if (enabled) {
                 if (telemetry == null) telemetry = new TelemetryEngine();
-                navLabels[0].Text = "实时监控与隔离";
+                navLabels[0].Text = "监控与隔离";
                 navButtons[2].Visibility = Visibility.Visible;
-                debugSubText.Text = "已开启 · 实时监控与 60s 评测";
-                debugSubText.Foreground = Theme.Brush(Theme.Cyan);
             } else {
                 DisposeTelemetry();
                 navLabels[0].Text = "轻跑控制台";
                 navButtons[2].Visibility = Visibility.Collapsed;
-                debugSubText.Text = "已关闭 · 零监控采样开销";
-                debugSubText.Foreground = Theme.Brush(Theme.Subtle);
                 if (currentPage == 2) Navigate(0);
             }
 
@@ -357,8 +320,8 @@ namespace MateLite.UI {
 
             if (showToast) {
                 ShowToast(
-                    enabled ? "已开启调试与评测模式" : "已切换至极致低占用模式",
-                    enabled ? "已启动实时监控曲线、组件耗时拆解与 60 秒收益验证。" : "已彻底停止遥测轮询与图表绘制并释放 PDH/NVML 句柄。",
+                    enabled ? "已开启调试模式" : "已切回极简零监控模式",
+                    enabled ? "已解锁实时曲线、核心拓扑图与 60 秒评测。" : "已停止全部后台采样并释放监控句柄。",
                     false);
             }
         }
@@ -379,9 +342,9 @@ namespace MateLite.UI {
 
         Button CaptionIcon(int glyph, string tip, Action act) {
             var b = new Button {
-                Content = Theme.Glyph(glyph, Theme.Muted, 11.5),
+                Content = Theme.Glyph(glyph, Theme.Muted, 12),
                 ToolTip = tip,
-                Width = 38, Height = 30,
+                Width = 40, Height = 32,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Cursor = System.Windows.Input.Cursors.Hand
@@ -395,7 +358,7 @@ namespace MateLite.UI {
             var tpl = new ControlTemplate(typeof(Button));
             var bd = new FrameworkElementFactory(typeof(Border));
             bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
             bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
             bd.AppendChild(cp);
@@ -425,7 +388,7 @@ namespace MateLite.UI {
                 contentDeck.Children[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
                 navButtons[i].Background = Theme.Brush(active ? Theme.CardAltBg : Theme.SidebarBg);
                 navIcons[i].Foreground = Theme.Brush(active ? Theme.Cyan : Theme.Muted);
-                navIndicators[i].Background = active ? Theme.Brush(Theme.Cyan) : Brushes.Transparent;
+                navLabels[i].Foreground = Theme.Brush(active ? Theme.Ink : Theme.Muted);
             }
             if (returningHome && Config.DebugMode) ResumeHomeBaseline();
             if (index == 0 && !Config.DebugMode) Home.RefreshCleanOverview();
@@ -474,7 +437,7 @@ namespace MateLite.UI {
             try {
                 if (isolator.IsRunning || wasWorkerRunning) {
                     bool ok = await isolator.StopAsync();
-                    // 中-08: Never mark UI idle if the Worker process is still confirmed alive!
+                    var stopSt = isolator.LastStatus;
                     if (isolator.IsRunning) {
                         wasWorkerRunning = true;
                         UpdateIsolationUi(true, new IsolationStatus {
@@ -487,8 +450,15 @@ namespace MateLite.UI {
                     } else {
                         wasWorkerRunning = false;
                         UpdateIsolationUi(false, null);
-                        ShowToast(ok ? "核心隔离已停止" : "还原未完全确认",
-                            ok ? "已回读验证并还原全部进程的 CPU Sets、Job 限速与优先级。" : "部分进程或 Job 限速未能验证还原，请检查残留权限或重启伴侣。", !ok);
+                        // A-H10: Distinguish exact restoration vs preserved external modifications vs unconfirmed failure!
+                        int preservedExt = stopSt != null ? stopSt.PreservedExternalCount : 0;
+                        if (!ok) {
+                            ShowToast("还原未完全确认", "部分进程或 Job 限速未能验证还原，请检查残留权限或重启伴侣。", true);
+                        } else if (preservedExt > 0) {
+                            ShowToast("核心隔离已停止", string.Format("已解除隔离管理，并保留 {0} 处外部工具修改的调度设置。", preservedExt), false);
+                        } else {
+                            ShowToast("核心隔离已停止", "已回读验证并还原受控进程的调度状态与限速。", false);
+                        }
                     }
                     UpdatePollTimerState();
                     return;
@@ -509,9 +479,9 @@ namespace MateLite.UI {
                     UpdateIsolationUi(isolator.IsRunning, st);
                     UpdatePollTimerState();
                     string startMsg = st != null && st.IsolatedProcesses > 0
-                        ? "隔离区：" + Topology.IsolatedRangeLabel + " · 已隔离 " + st.IsolatedProcesses + " 个进程。"
+                        ? "已隔离 " + st.IsolatedProcesses + " 个后台进程，游戏核心已就绪。"
                         : "后台隔离引擎已就绪（" + (st != null ? st.State : "等待目标") + "）。";
-                    ShowToast("核心隔离引擎已启动", startMsg, false);
+                    ShowToast("核心隔离已启动", startMsg, false);
                 } catch (Exception ex) {
                     startErr = ex;
                 }
@@ -527,14 +497,14 @@ namespace MateLite.UI {
 
         public void SafeLaunch() {
             string msg = MateOptimizer.SafeLaunchSequence(Config.UseLive2D, Config.LimitVtsWindow720p);
-            ShowToast("安全启动编排完成", msg, false);
+            ShowToast("安全启动完成", msg, false);
         }
 
         void UpdateIsolationUi(bool running, IsolationStatus st) {
             Home.UpdateIsolation(running, st);
             if (!running) {
                 sidebarDot.Fill = Theme.Brush(Theme.Subtle);
-                sidebarStatus.Text = "核心隔离待机";
+                sidebarStatus.Text = "隔离待机";
                 sidebarStatus.Foreground = Theme.Brush(Theme.Muted);
             } else {
                 bool warn = st != null && ((st.Errors > 0 && st.IsolatedProcesses == 0) || !st.FullyRestored || st.ExternalConflicts > 0);
@@ -555,7 +525,6 @@ namespace MateLite.UI {
                 ShowToast("隔离后台进程已意外退出", rec.IsClean ? "已自动核对并还原残留状态。" : "仍有未确认还原项，请重启直播伴侣。", true);
             }
 
-            // Clean Mode: ZERO telemetry sampling, ZERO PDH/NVML polling!
             if (!Config.DebugMode || telemetry == null) return;
             if (!IsVisible || WindowState == WindowState.Minimized) { MarkHomePaused(); return; }
             if (currentPage == 0) {
@@ -592,12 +561,12 @@ namespace MateLite.UI {
                     if (s != null) trayIcon = new System.Drawing.Icon(s, 32, 32);
                 }
                 trayMenu = new Forms.ContextMenuStrip { ShowImageMargin = false };
-                trayMenu.Items.Add("打开伴侣轻跑 0.6", null, (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)));
-                trayVerifyItem = trayMenu.Items.Add("60 秒收益验证", null, (s, e) => Dispatcher.BeginInvoke(new Action(() => { RestoreFromTray(); Navigate(2); })));
+                trayMenu.Items.Add("打开伴侣轻跑", null, (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)));
+                trayVerifyItem = trayMenu.Items.Add("60 秒评测", null, (s, e) => Dispatcher.BeginInvoke(new Action(() => { RestoreFromTray(); Navigate(2); })));
                 trayVerifyItem.Visible = Config.DebugMode;
                 trayMenu.Items.Add(new Forms.ToolStripSeparator());
                 trayMenu.Items.Add("退出并还原调度", null, (s, e) => Dispatcher.BeginInvoke(new Action(Close)));
-                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.6 预览版", ContextMenuStrip = trayMenu };
+                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.6.6", ContextMenuStrip = trayMenu };
                 tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) Dispatcher.BeginInvoke(new Action(RestoreFromTray)); };
             } catch { }
         }

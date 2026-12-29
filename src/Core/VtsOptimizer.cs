@@ -435,6 +435,8 @@ namespace MateLite.Core {
             Dictionary<string, object> rawBatchDict;
             var batch = BackupStore.LoadLatestActionableUnifiedBatch(out batchFile, out rawBatchDict);
             if (batch != null) {
+                // A-H06: Strictly validate UnifiedBatchManifest SchemaVersion, BatchId & stage coherence BEFORE touching disk/registry!
+                BackupStore.ValidateUnifiedBatchManifestRaw(rawBatchDict, batch, batchFile);
                 // 高-09: Bidirectional GlobalSeq guard against any newer standalone operation
                 if (!string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored &&
                     BackupStore.HasNewerStandaloneSnapshotThanGlobal(MateOptimizer.Scope, curMateRoot, batch.GlobalSeq))

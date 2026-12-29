@@ -38,6 +38,7 @@ namespace MateLite.Core {
         public int Errors;
         public int LastErrorCode;
         public int ExternalConflicts;
+        public int PreservedExternalCount;
         public bool FullyRestored = true;
         public int UnrestoredProcesses;
         public string IsolatedCoresLabel = "";
@@ -338,18 +339,34 @@ namespace MateLite.Core {
             catch { return false; }
         }
 
+        enum LedgerLookupStatus { NotFound, Found, Error }
+
         /// <summary>
-        /// Looks up an existing unresolved WAL record so re-isolation NEVER overwrites first-seen original values (fixes H-R02).
+        /// Tri-state WAL lookup: distinguishes NotFound vs Found vs Error so read failures NEVER erase original baselines (fixes A-H02).
         /// </summary>
-        static RecoveryRecord TryFindExistingLedgerRecord(int pid, long birthTicks) {
-            return WithLedgerMutex(() => {
-                string file = AppPaths.RecoveryLedgerFile;
-                if (!File.Exists(file)) return null;
-                try {
+        static LedgerLookupStatus LookupLedgerRecord(int pid, long birthTicks, out RecoveryRecord record) {
+            record = null;
+            try {
+                RecoveryRecord found = null;
+                bool ok = WithLedgerMutex(() => {
+                    string file = AppPaths.RecoveryLedgerFile;
+                    if (!File.Exists(file)) return true;
                     var list = new JavaScriptSerializer().Deserialize<List<RecoveryRecord>>(File.ReadAllText(file, Encoding.UTF8));
-                    return list == null ? null : list.FirstOrDefault(r => r.Pid == pid && r.CreationTimeTicks == birthTicks);
-                } catch { return null; }
-            });
+                    if (list == null) throw new InvalidDataException("WAL ledger is null");
+                    found = list.FirstOrDefault(r => r.Pid == pid && r.CreationTimeTicks == birthTicks);
+                    return true;
+                });
+                record = found;
+                return found != null ? LedgerLookupStatus.Found : (ok ? LedgerLookupStatus.NotFound : LedgerLookupStatus.Error);
+            } catch {
+                record = null;
+                return LedgerLookupStatus.Error;
+            }
+        }
+
+        static RecoveryRecord TryFindExistingLedgerRecord(int pid, long birthTicks) {
+            RecoveryRecord rec;
+            return LookupLedgerRecord(pid, birthTicks, out rec) == LedgerLookupStatus.Found ? rec : null;
         }
 
         static int CountUnresolvedInLedger(int sessionId, out bool corrupted) {
@@ -368,9 +385,9 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Cross-process mutex-protected WAL upsert; preserves existing original baselines (fixes H-R02 & H-R03).
+        /// Cross-process mutex-protected WAL upsert; preserves existing original baselines & dirty flags unless explicitly verified cleared (fixes A-H02).
         /// </summary>
-        static void UpsertLedgerStrict(RecoveryRecord rec) {
+        static void UpsertLedgerStrict(RecoveryRecord rec, bool allowClearDirty = false) {
             WithLedgerMutex(() => {
                 AppPaths.EnsureDirs();
                 string file = AppPaths.RecoveryLedgerFile;
@@ -383,17 +400,29 @@ namespace MateLite.Core {
                 }
                 var prev = list.FirstOrDefault(r => r.Pid == rec.Pid && r.CreationTimeTicks == rec.CreationTimeTicks);
                 if (prev != null) {
-                    // 高-05 & 中-01: Preserve first-seen ORIGINAL baselines ONLY; respect caller's verified current dirty flags!
                     if (prev.OriginalCpuSetsKnown) {
                         rec.OriginalCpuSetsKnown = true;
                         rec.OriginalCpuSetIds = prev.OriginalCpuSetIds;
                     }
-                    if (prev.PriorityDirty && rec.PriorityDirty) {
-                        rec.OriginalPriorityClass = prev.OriginalPriorityClass;
-                    }
-                    if (prev.EcoDirty && rec.EcoDirty) {
-                        rec.OriginalPowerMask = prev.OriginalPowerMask;
-                        rec.OriginalPowerState = prev.OriginalPowerState;
+                    if (!allowClearDirty) {
+                        if (prev.CpuSetDirty && !rec.CpuSetDirty) {
+                            rec.CpuSetDirty = true;
+                            rec.AppliedCpuSetIds = prev.AppliedCpuSetIds;
+                            rec.PendingAppliedCpuSetIds = prev.PendingAppliedCpuSetIds;
+                            rec.CpuSetApplyPhase = prev.CpuSetApplyPhase;
+                        }
+                        if (prev.PriorityDirty) {
+                            rec.PriorityDirty = true;
+                            rec.OriginalPriorityClass = prev.OriginalPriorityClass;
+                        }
+                        if (prev.EcoDirty) {
+                            rec.EcoDirty = true;
+                            rec.OriginalPowerMask = prev.OriginalPowerMask;
+                            rec.OriginalPowerState = prev.OriginalPowerState;
+                        }
+                    } else {
+                        if (prev.PriorityDirty && rec.PriorityDirty) rec.OriginalPriorityClass = prev.OriginalPriorityClass;
+                        if (prev.EcoDirty && rec.EcoDirty) { rec.OriginalPowerMask = prev.OriginalPowerMask; rec.OriginalPowerState = prev.OriginalPowerState; }
                     }
                     list.Remove(prev);
                 }
@@ -612,7 +641,7 @@ namespace MateLite.Core {
             }
 
             try {
-                if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger());
+                if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger(), true);
                 else if (!TryRemoveFromLedger(tp.Pid, tp.CreationTicks)) allOk = false;
             } catch { allOk = false; }
             return allOk;
@@ -627,16 +656,38 @@ namespace MateLite.Core {
             }
         }
 
+        static string WorkerLifeMutexName(int sessionId) {
+            return string.Format(@"Local\MateLiteWorkerLife_{0}_{1}", sessionId, ScopeHash());
+        }
+
         /// <summary>
         /// Worker connects as CLIENT to UI-hosted NamedPipeServerStream (eliminates High->Medium UAC Access Denied!).
+        /// Verifies parent identity & acquires Worker Lifecycle Mutex BEFORE running orphan recovery (fixes A-H03).
         /// </summary>
         public static int RunWorker(int parentPid, long parentBirth, string pipeName) {
+            int mySession = Process.GetCurrentProcess().SessionId;
+            if (!IsParentStillAlive(parentPid, parentBirth)) return 2;
+
+            using (var lifeMutex = new Mutex(false, WorkerLifeMutexName(mySession))) {
+                bool lifeOwned = false;
+                try {
+                    try { lifeOwned = lifeMutex.WaitOne(0); }
+                    catch (AbandonedMutexException) { lifeOwned = true; }
+                    if (!lifeOwned) return 3; // Another legitimate Worker is already active — DO NOT disturb its Job or WAL!
+                    return RunWorkerLocked(parentPid, parentBirth, pipeName, mySession);
+                } finally {
+                    if (lifeOwned) { try { lifeMutex.ReleaseMutex(); } catch { } }
+                }
+            }
+        }
+
+        static int RunWorkerLocked(int parentPid, long parentBirth, string pipeName, int mySession) {
             var startupRecovery = RecoverOrphanedEntries();
             var topo = CpuTopology.Detect();
-            int mySession = Process.GetCurrentProcess().SessionId;
             string mateRoot = AppPaths.FindMateInstallRoot();
             string vtsExe = AppPaths.FindVtsExe();
             string vtsDir = string.IsNullOrEmpty(vtsExe) ? "" : Path.GetDirectoryName(vtsExe);
+            int preservedExternalTotal = 0;
 
             var policy = new IsolationPolicy();
             var status = new IsolationStatus {
@@ -696,14 +747,17 @@ namespace MateLite.Core {
                 }
                 foreach (var kv in tracked.ToArray()) {
                     var tp = kv.Value;
+                    bool hadExtBefore = tp.ExternalCpuSetConflict;
                     bool ok = false;
                     try { ok = RestoreTrackedVerified(tp, true, true, true); } catch { ok = false; }
+                    if (tp.ExternalCpuSetConflict && !hadExtBefore) preservedExternalTotal++;
                     if (ok && !tp.HasAnyDirty) {
                         try { tp.Dispose(); } catch { }
                         tracked.Remove(kv.Key);
                         jobAssignedKeys.Remove(tp.Pid + "-" + tp.CreationTicks);
                     }
                 }
+                lock (sync) { status.PreservedExternalCount = preservedExternalTotal; }
             };
 
             try {
@@ -789,14 +843,15 @@ namespace MateLite.Core {
                         if (doReverify && tp.CpuSetVerified && !tp.ExternalCpuSetConflict) {
                             uint[] liveSets;
                             if (TryGetProcessCpuSets(tp.Handle, out liveSets) && !CpuSetsEqual(liveSets, tp.AppliedCpuSetIds)) {
-                                // 高-07: External tool modified CPU Sets -> enter conflict state, NEVER overwrite user's external change!
+                                // 高-07 & A-H10: External tool modified CPU Sets -> enter conflict state, preserve external choice & count it!
                                 tp.ExternalCpuSetConflict = true;
+                                preservedExternalTotal++;
                                 tp.CpuSetVerified = false;
                                 tp.CpuSetDirty = false;
                                 tp.CpuSetApplyPhase = "idle";
                                 tp.PendingAppliedCpuSetIds = new uint[0];
                                 try {
-                                    if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger());
+                                    if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger(), true);
                                     else TryRemoveFromLedger(tp.Pid, tp.CreationTicks);
                                 } catch { }
                             }
@@ -906,9 +961,14 @@ namespace MateLite.Core {
                                         };
                                         ownershipTaken = true;
 
-                                        // H-R02: Inherit existing unresolved WAL baseline if this PID wasn't restored yet!
-                                        var existingRec = TryFindExistingLedgerRecord(p.Id, birth);
-                                        if (existingRec != null) {
+                                        // A-H02: Tri-state WAL lookup — if ledger read failed, SKIP modifying this PID to avoid overwriting originals!
+                                        RecoveryRecord existingRec;
+                                        var lookup = LookupLedgerRecord(p.Id, birth, out existingRec);
+                                        if (lookup == LedgerLookupStatus.Error) {
+                                            errors++;
+                                            continue;
+                                        }
+                                        if (lookup == LedgerLookupStatus.Found && existingRec != null) {
                                             tp.OriginalCpuSetsKnown = existingRec.OriginalCpuSetsKnown;
                                             tp.OriginalCpuSetIds = existingRec.OriginalCpuSetIds ?? new uint[0];
                                             tp.AppliedCpuSetIds = existingRec.AppliedCpuSetIds ?? new uint[0];
@@ -979,6 +1039,7 @@ namespace MateLite.Core {
                         status.Errors = errors;
                         status.LastErrorCode = lastErr;
                         status.ExternalConflicts = extConflicts;
+                        status.PreservedExternalCount = preservedExternalTotal;
                         status.UnrestoredProcesses = curUnresolved;
                         status.FullyRestored = curUnresolved == 0 && !curCorrupt;
                         status.State = errors > 0 && status.IsolatedProcesses == 0 ? "权限不足或应用失败"
@@ -1043,18 +1104,17 @@ namespace MateLite.Core {
                     tp.CpuSetVerified = true;
                     try { UpsertLedgerStrict(tp.ToLedger()); } catch { }
                 } else {
+                    // A-H01: SetProcessDefaultCpuSets SUCCEEDED but read-back failed -> KEEP "applying" + PendingAppliedCpuSetIds!
+                    // NEVER clear pending set until verified restored or confirmed external!
                     errors++;
-                    tp.PendingAppliedCpuSetIds = new uint[0];
-                    tp.CpuSetApplyPhase = hadPriorDirty ? "applied" : "idle";
-                    if (!hadPriorDirty) RestoreTrackedVerified(tp, true, false, false);
-                    else { try { UpsertLedgerStrict(tp.ToLedger()); } catch { } }
+                    try { UpsertLedgerStrict(tp.ToLedger()); } catch { }
                 }
             } else {
                 tp.CpuSetDirty = hadPriorDirty;
                 tp.AppliedCpuSetIds = hadPriorDirty ? priorConfirmed : new uint[0];
                 tp.PendingAppliedCpuSetIds = new uint[0];
                 tp.CpuSetApplyPhase = hadPriorDirty ? "applied" : "idle";
-                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
+                try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger(), true); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
                 errors++;
                 lastErr = Marshal.GetLastWin32Error();
             }
@@ -1297,11 +1357,14 @@ namespace MateLite.Core {
         bool StopInternal() {
             bool verifiedClean = true;
             bool workerStillAlive = false;
+            int preservedExternal = LastStatus != null ? LastStatus.PreservedExternalCount : 0;
             if (worker != null) {
                 try {
                     if (!worker.HasExited && serverPipe != null && serverPipe.IsConnected && pipeWriter != null) {
                         try {
-                            ExchangeInternalAsync(new IsolationPolicy { StopRequested = true }, 1500).Wait(1800);
+                            var stopReply = ExchangeInternalAsync(new IsolationPolicy { StopRequested = true }, 1500).Result;
+                            if (stopReply != null && stopReply.PreservedExternalCount > preservedExternal)
+                                preservedExternal = stopReply.PreservedExternalCount;
                         } catch { }
                     }
                     DisposePipe();
@@ -1344,7 +1407,8 @@ namespace MateLite.Core {
             LastStatus = new IsolationStatus {
                 State = verifiedClean ? "未开启" : "部分还原未确认",
                 FullyRestored = verifiedClean,
-                UnrestoredProcesses = leftover
+                UnrestoredProcesses = leftover,
+                PreservedExternalCount = preservedExternal
             };
             return verifiedClean;
         }

@@ -297,7 +297,7 @@ namespace MateLite.Core {
     }
 
     public sealed class BackupManifest {
-        public int SchemaVersion = 2;
+        public int SchemaVersion = 0; // A-H06: defaults to 0 so missing version fails strict validation
         public long Sequence;
         public long GlobalSeq;
         public string TransactionId = "";
@@ -349,7 +349,7 @@ namespace MateLite.Core {
     /// Pre-written unified batch manifest with explicit per-subtask stages & global sequence (fixes 高-01, 高-02, 高-03, 高-06, 高-09).
     /// </summary>
     public sealed class UnifiedBatchManifest {
-        public int SchemaVersion = 2;
+        public int SchemaVersion = 0; // A-H06: defaults to 0 so missing version fails strict validation
         public long Sequence;
         public long GlobalSeq;
         public string BatchId = "";
@@ -466,6 +466,9 @@ namespace MateLite.Core {
                         } catch { }
                     }
                 }
+                // A-H07: Include standalone GameMode backup GlobalSeq in floor rebuild!
+                long gmSeq = SystemTuner.ReadStandaloneGameModeGlobalSeqFloor();
+                if (gmSeq > floor) floor = gmSeq;
                 long next = floor + 1;
                 File.WriteAllText(seqFile, next.ToString(), new UTF8Encoding(false));
                 return next;
@@ -559,16 +562,37 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Bidirectional ordering guard (高-09): checks whether any active unified batch with GlobalSeq > thanGlobalSeq touches the given resource.
+        /// Strict raw-JSON schema validator for UnifiedBatchManifest (fixes A-H06).
+        /// </summary>
+        public static void ValidateUnifiedBatchManifestRaw(Dictionary<string, object> raw, UnifiedBatchManifest b, string filePath) {
+            if (raw == null || b == null) throw new InvalidDataException("统一批次清单损坏：" + filePath);
+            if (!raw.ContainsKey("SchemaVersion") || raw["SchemaVersion"] == null)
+                throw new InvalidDataException("统一批次清单缺少 SchemaVersion：" + filePath);
+            int ver = Convert.ToInt32(raw["SchemaVersion"]);
+            if (ver != 2) throw new InvalidDataException("不支持的统一批次清单版本：" + ver);
+            if (b.Sequence <= 0 || b.GlobalSeq <= 0 || string.IsNullOrWhiteSpace(b.BatchId))
+                throw new InvalidDataException("统一批次清单序号或批次号无效：" + filePath);
+            string expectedName = Path.GetFileNameWithoutExtension(filePath);
+            if (!string.Equals(b.BatchId, expectedName, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("统一批次文件名与 BatchId 不一致：" + expectedName);
+            if ((b.MateStage == "planned" || b.MateStage == "committed") && string.IsNullOrWhiteSpace(b.MateTxId))
+                throw new InvalidDataException("统一批次伴侣阶段有效但缺少 MateTxId：" + b.BatchId);
+            if ((b.VtsStage == "planned" || b.VtsStage == "committed") && string.IsNullOrWhiteSpace(b.VtsTxId))
+                throw new InvalidDataException("统一批次 VTS 阶段有效但缺少 VtsTxId：" + b.BatchId);
+        }
+
+        /// <summary>
+        /// Bidirectional ordering guard (高-09 & A-H08): NEVER swallows corrupted manifests as "no conflict"!
         /// </summary>
         public static string FindNewerActiveUnifiedBatchCovering(string resource, long thanGlobalSeq) {
             if (!Directory.Exists(UnifiedBatchDir)) return null;
             var js = new JavaScriptSerializer();
             foreach (var f in Directory.GetFiles(UnifiedBatchDir, "*.json")) {
-                UnifiedBatchManifest b;
-                try { b = js.Deserialize<UnifiedBatchManifest>(File.ReadAllText(f, Encoding.UTF8)); }
-                catch { continue; }
-                if (b == null || b.State == "restored" || b.GlobalSeq <= thanGlobalSeq) continue;
+                string rawText = File.ReadAllText(f, Encoding.UTF8);
+                var raw = js.Deserialize<Dictionary<string, object>>(rawText);
+                var b = js.Deserialize<UnifiedBatchManifest>(rawText);
+                ValidateUnifiedBatchManifestRaw(raw, b, f);
+                if (b.State == "restored" || b.GlobalSeq <= thanGlobalSeq) continue;
                 bool touches = false;
                 if (resource == "mate" && !string.IsNullOrEmpty(b.MateTxId) && !b.MateRestored) touches = true;
                 else if (resource == "vts" && ((!string.IsNullOrEmpty(b.VtsTxId) && !b.VtsRestored) || (b.VtsWindowChanged && !b.VtsWindowRestored))) touches = true;
@@ -579,7 +603,7 @@ namespace MateLite.Core {
         }
 
         /// <summary>
-        /// Bidirectional ordering guard (高-09): checks whether any active standalone snapshot with GlobalSeq > thanGlobalSeq exists for scope.
+        /// Bidirectional ordering guard (高-09 & A-H08): rejects corrupted or missing manifest inside active snapshot dir instead of silently skipping!
         /// </summary>
         public static bool HasNewerStandaloneSnapshotThanGlobal(string scope, string trustedCurrentRoot, long thanGlobalSeq) {
             string dir = SnapshotsDir(scope);
@@ -588,14 +612,17 @@ namespace MateLite.Core {
             string normRoot = Path.GetFullPath(trustedCurrentRoot);
             foreach (var sub in Directory.GetDirectories(dir)) {
                 string mf = Path.Combine(sub, "manifest.json");
-                if (!File.Exists(mf)) continue;
-                try {
-                    var m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
-                    if (m != null && string.IsNullOrEmpty(m.ParentBatchId) && m.State != "restored" &&
-                        m.GlobalSeq > thanGlobalSeq &&
-                        string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
-                        return true;
-                } catch { }
+                if (!File.Exists(mf))
+                    throw new InvalidDataException("检测到不完整的独立快照目录（缺失 manifest.json）：" + sub + "，已中止防越序覆盖。");
+                string rawText = File.ReadAllText(mf, Encoding.UTF8);
+                var raw = js.Deserialize<Dictionary<string, object>>(rawText);
+                var m = js.Deserialize<BackupManifest>(rawText);
+                if (raw == null || m == null || !raw.ContainsKey("SchemaVersion") || Convert.ToInt32(raw["SchemaVersion"]) != 2)
+                    throw new InvalidDataException("检测到损坏或版本不兼容的独立快照清单：" + mf + "，已中止防越序覆盖。");
+                if (string.IsNullOrEmpty(m.ParentBatchId) && m.State != "restored" &&
+                    m.GlobalSeq > thanGlobalSeq &&
+                    string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
+                    return true;
             }
             return false;
         }
@@ -648,7 +675,7 @@ namespace MateLite.Core {
             var js = new JavaScriptSerializer();
 
             var touched = new Stack<PlannedFileWrite>();
-            bool regApplied = false;
+            bool regMayHaveWritten = false;
             bool dirCreated = false;
 
             try {
@@ -706,13 +733,13 @@ namespace MateLite.Core {
                     }
                 }
 
-                // Stage 3: Coordinated VTS Unity Registry update inside the same transaction (高-04)!
+                // Stage 3: Coordinated VTS Unity Registry update inside the same transaction (高-04 & A-H04)!
                 if (hasRegAction) {
                     manifest.VtsWindowChanged = true;
                     SameVolumeAtomicReplace(manifestPath, new UTF8Encoding(false).GetBytes(js.Serialize(manifest)));
+                    regMayHaveWritten = true; // A-H04: Set BEFORE invoking action so partial-write throw still triggers outer rollback!
                     VtsWindowBackup appliedOrig = applyVtsWindowAction();
                     if (appliedOrig != null) manifest.VtsWindowOriginal = appliedOrig;
-                    regApplied = true;
                 }
 
                 manifest.State = "committed";
@@ -720,7 +747,7 @@ namespace MateLite.Core {
                 return txId;
             } catch (Exception ex) {
                 var rollbackErrors = new List<string>();
-                if (regApplied && manifest.VtsWindowOriginal != null) {
+                if (regMayHaveWritten && manifest.VtsWindowOriginal != null) {
                     try { SystemTuner.RestoreVtsUnityWindowState(manifest.VtsWindowOriginal); manifest.VtsWindowRestored = true; }
                     catch (Exception rex) { rollbackErrors.Add("Unity 窗口注册表回滚失败: " + rex.Message); }
                 }
@@ -797,10 +824,15 @@ namespace MateLite.Core {
             var subDirs = Directory.GetDirectories(dir).OrderByDescending(x => x).ToArray();
             foreach (var sub in subDirs) {
                 string mf = Path.Combine(sub, "manifest.json");
-                if (!File.Exists(mf)) continue;
+                if (!File.Exists(mf))
+                    throw new InvalidDataException("检测到不完整的快照目录（缺失 manifest.json）：" + sub + "，已中止以防误选旧快照。");
                 BackupManifest m;
                 try {
-                    m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                    string rawText = File.ReadAllText(mf, Encoding.UTF8);
+                    var raw = js.Deserialize<Dictionary<string, object>>(rawText);
+                    m = js.Deserialize<BackupManifest>(rawText);
+                    if (raw == null || m == null || !raw.ContainsKey("SchemaVersion") || Convert.ToInt32(raw["SchemaVersion"]) != 2)
+                        throw new InvalidDataException("缺失或不支持的 SchemaVersion");
                 } catch (Exception ex) {
                     throw new InvalidDataException("检测到损坏的备份清单（" + sub + "），已中止以防误选旧快照：" + ex.Message, ex);
                 }
@@ -843,6 +875,11 @@ namespace MateLite.Core {
             var manifest = js.Deserialize<BackupManifest>(rawMf);
             if (manifest == null || rawDict == null)
                 return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单损坏：" + mf };
+            // A-H06: Explicitly enforce SchemaVersion == 2 and valid sequence/globalSeq from raw JSON!
+            if (!rawDict.ContainsKey("SchemaVersion") || rawDict["SchemaVersion"] == null || Convert.ToInt32(rawDict["SchemaVersion"]) != 2)
+                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单缺少或包含不支持的 SchemaVersion：" + mf };
+            if (manifest.Sequence <= 0 || manifest.GlobalSeq <= 0)
+                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单序号无效：" + mf };
 
             bool hasFiles = manifest.Files != null && manifest.Files.Count > 0;
             if (!hasFiles && !manifest.VtsWindowChanged)
@@ -974,6 +1011,11 @@ namespace MateLite.Core {
                 while (applied.Count > 0) {
                     var item = applied.Pop();
                     try {
+                        // A-H05: Verify current disk content still matches what this restore wrote before compensating!
+                        if (File.Exists(item.TargetPath) && !File.ReadAllBytes(item.TargetPath).SequenceEqual(item.TargetNewBytes)) {
+                            rbErrs.Add(item.Key + ": 反向补偿前检测到外部并发修改，已保留现场");
+                            continue;
+                        }
                         if (item.OriginallyExisted) SameVolumeAtomicReplace(item.TargetPath, item.PreRestoreBytes);
                         else if (File.Exists(item.TargetPath)) File.Delete(item.TargetPath);
                     } catch (Exception rex) { rbErrs.Add(item.Key + ": " + rex.Message); }

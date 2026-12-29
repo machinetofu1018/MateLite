@@ -185,12 +185,19 @@ namespace MateLite.Core {
         public static GameModeBackup SetGameMode(bool enabled, bool recordStandaloneBackup = true) {
             var original = CaptureGameModeState();
             if (recordStandaloneBackup) {
-                original.GlobalSeq = BackupStore.NextGlobalSeq();
-                if (!File.Exists(GameModeBackupFile)) {
-                    Directory.CreateDirectory(Path.GetDirectoryName(GameModeBackupFile));
-                    BackupStore.SameVolumeAtomicReplace(GameModeBackupFile,
-                        new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(original)));
+                long newSeq = BackupStore.NextGlobalSeq();
+                Directory.CreateDirectory(Path.GetDirectoryName(GameModeBackupFile));
+                GameModeBackup toSave;
+                if (File.Exists(GameModeBackupFile)) {
+                    // A-H07: Preserve original baseline values while updating GlobalSeq to latest modification!
+                    toSave = ParseAndValidateGameModeBackup(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
+                    toSave.GlobalSeq = newSeq;
+                } else {
+                    toSave = original;
+                    toSave.GlobalSeq = newSeq;
                 }
+                BackupStore.SameVolumeAtomicReplace(GameModeBackupFile,
+                    new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(toSave)));
             }
 
             int target = enabled ? 1 : 0;
@@ -264,12 +271,19 @@ namespace MateLite.Core {
             }
         }
 
-        public static bool HasStandaloneGameModeBackupNewerThan(long thanGlobalSeq) {
-            if (!File.Exists(GameModeBackupFile)) return false;
+        public static long ReadStandaloneGameModeGlobalSeqFloor() {
+            if (!File.Exists(GameModeBackupFile)) return 0;
             try {
                 var snap = ParseAndValidateGameModeBackup(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
-                return snap.GlobalSeq > thanGlobalSeq;
-            } catch { return false; }
+                return snap.GlobalSeq;
+            } catch { return 0; }
+        }
+
+        // A-H08: Never swallow corrupted standalone GameMode backup as "false" (no conflict)!
+        public static bool HasStandaloneGameModeBackupNewerThan(long thanGlobalSeq) {
+            if (!File.Exists(GameModeBackupFile)) return false;
+            var snap = ParseAndValidateGameModeBackup(File.ReadAllText(GameModeBackupFile, Encoding.UTF8));
+            return snap.GlobalSeq > thanGlobalSeq;
         }
 
         public static bool RestoreGameModeBackup() {
@@ -308,12 +322,31 @@ namespace MateLite.Core {
             return info;
         }
 
+        static int GetVtsWindowSemanticSlot(string name) {
+            if (string.IsNullOrWhiteSpace(name)) return -1;
+            for (int i = 0; i < AllowedVtsWindowPrefixes.Length; i++) {
+                if (name.StartsWith(AllowedVtsWindowPrefixes[i], StringComparison.OrdinalIgnoreCase) && name.Length > AllowedVtsWindowPrefixes[i].Length)
+                    return i;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// A-H09: Enforce exact same semantic uniqueness (at most 1 value per category, max 4 total) during capture as during restore!
+        /// </summary>
         public static VtsWindowBackup CaptureVtsUnityWindowState() {
             var backup = new VtsWindowBackup { SchemaVersion = 1 };
+            var seenSlots = new HashSet<int>();
             using (var key = Registry.CurrentUser.OpenSubKey(VtsUnityKey)) {
                 if (key == null) return backup;
                 foreach (string name in key.GetValueNames()) {
-                    if (!IsAllowedVtsWindowValueName(name)) continue;
+                    int slot = GetVtsWindowSemanticSlot(name);
+                    if (slot < 0) continue;
+                    if (!seenSlots.Add(slot)) {
+                        // Duplicate semantic key in Unity registry -> return empty so MateLite refuses creating an unrestorable backup!
+                        backup.Entries.Clear();
+                        return backup;
+                    }
                     object val = key.GetValue(name);
                     if (val == null) continue;
                     var kind = key.GetValueKind(name);
@@ -350,6 +383,7 @@ namespace MateLite.Core {
 
             var result = new VtsWindowBackup { SchemaVersion = 1 };
             var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenSlots = new HashSet<int>();
             foreach (var item in rawList) {
                 var ed = item as Dictionary<string, object>;
                 if (ed == null) throw new InvalidDataException("VTS Unity 窗口备份包含非对象条目。");
@@ -358,10 +392,11 @@ namespace MateLite.Core {
                         throw new InvalidDataException("VTS Unity 窗口备份条目缺少必填字段：" + req);
                 }
                 string name = ed["Name"] as string;
-                if (!IsAllowedVtsWindowValueName(name))
+                int slot = GetVtsWindowSemanticSlot(name);
+                if (slot < 0)
                     throw new InvalidDataException("VTS Unity 窗口备份包含非窗口配置键：" + (name ?? "(null)"));
-                if (!seenNames.Add(name))
-                    throw new InvalidDataException("VTS Unity 窗口备份包含重复键名：" + name);
+                if (!seenNames.Add(name) || !seenSlots.Add(slot))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含重复窗口语义键：" + name);
                 if (!(ed["Existed"] is bool))
                     throw new InvalidDataException("VTS Unity 窗口备份 Existed 类型无效。");
                 bool existed = (bool)ed["Existed"];
@@ -383,11 +418,13 @@ namespace MateLite.Core {
             if (snap == null || snap.SchemaVersion != 1 || snap.Entries == null || snap.Entries.Count == 0 || snap.Entries.Count > 4)
                 throw new InvalidDataException("VTS Unity 窗口备份结构无效或为空。");
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenSlots = new HashSet<int>();
             foreach (var e in snap.Entries) {
-                if (e == null || !IsAllowedVtsWindowValueName(e.Name))
+                int slot = e == null ? -1 : GetVtsWindowSemanticSlot(e.Name);
+                if (slot < 0)
                     throw new InvalidDataException("VTS Unity 窗口备份包含非窗口配置键。");
-                if (!seen.Add(e.Name))
-                    throw new InvalidDataException("VTS Unity 窗口备份包含重复键名：" + e.Name);
+                if (!seen.Add(e.Name) || !seenSlots.Add(slot))
+                    throw new InvalidDataException("VTS Unity 窗口备份包含重复窗口语义键：" + e.Name);
                 if (e.Existed && !IsSupportedRegIntKind(e.Kind))
                     throw new InvalidDataException("VTS Unity 窗口备份包含不支持的注册表类型：" + e.Kind);
             }
@@ -450,19 +487,21 @@ namespace MateLite.Core {
                     }
                 }
                 return true;
-            } catch {
-                // Reverse rollback of all written entries
+            } catch (Exception ex) {
+                // A-H04: Propagate internal rollback failure explicitly instead of swallowing!
+                var rbErrs = new List<string>();
                 try {
                     using (var key = Registry.CurrentUser.CreateSubKey(VtsUnityKey)) {
-                        if (key != null) {
-                            while (written.Count > 0) {
-                                var prev = written.Pop();
-                                if (prev.Existed) key.SetValue(prev.Name, prev.Value, (RegistryValueKind)prev.Kind);
-                                else key.DeleteValue(prev.Name, false);
-                            }
+                        if (key == null) throw new Exception("无法打开注册表执行内部回滚");
+                        while (written.Count > 0) {
+                            var prev = written.Pop();
+                            if (prev.Existed) key.SetValue(prev.Name, prev.Value, (RegistryValueKind)prev.Kind);
+                            else key.DeleteValue(prev.Name, false);
                         }
                     }
-                } catch { }
+                } catch (Exception rex) { rbErrs.Add(rex.Message); }
+                if (rbErrs.Count > 0)
+                    throw new IOException("VTS Unity 窗口注册表写入及内部回滚失败：" + ex.Message + " / " + string.Join("; ", rbErrs), ex);
                 throw;
             }
         }

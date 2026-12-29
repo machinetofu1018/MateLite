@@ -20,7 +20,7 @@ namespace MateLite.Tests {
             Directory.CreateDirectory(outputDir);
 
             var log = new StringBuilder();
-            log.AppendLine("=== MateLite 0.6.5 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
+            log.AppendLine("=== MateLite 0.6.6 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
             log.AppendLine("TestRoot: " + testRoot + " | OutDir: " + outputDir);
 
             // 1. CPU Topology, non-contiguous formatting & numeric version compare
@@ -186,7 +186,9 @@ namespace MateLite.Tests {
             Assert(!win.Config.DebugMode && !win.IsTelemetryAllocated, "Clean Mode default must NOT allocate TelemetryEngine!");
             win.Navigate(0); win.SaveScreenshot(Path.Combine(outputDir, "page-home-clean.png"));
             win.NavigateToTuneTab(0); Assert(win.Tune.ActiveTab == 0, "tab 01 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab01.png"));
+            win.NavigateToTuneTab(1); Assert(win.Tune.ActiveTab == 1, "tab 02 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab02.png"));
             win.NavigateToTuneTab(2); Assert(win.Tune.ActiveTab == 2, "tab 03 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab03.png"));
+            win.NavigateToTuneTab(3); Assert(win.Tune.ActiveTab == 3, "tab 04 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab04.png"));
 
             // Switch ON Debug Mode -> verify TelemetryEngine allocated & all 3 pages render cleanly
             win.SetDebugMode(true, false);
