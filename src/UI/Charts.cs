@@ -8,20 +8,23 @@ using System.Windows.Shapes;
 using MateLite.Core;
 
 namespace MateLite.UI {
-    /// <summary>
-    /// Native WPF vector charts: smooth gradient area chart, mini KPI sparkline,
-    /// CPU core topology visual grid, inline progress bars, and grouped bar comparison chart.
-    /// </summary>
     public static class Charts {
         /// <summary>
-        /// Real-time dual-series gradient-filled area chart (e.g., Streaming CPU% & GPU 3D%).
+        /// Real 60-second timestamp-backed dual-series area chart with explicit gap breaks (fixes L-04).
+        /// Never stitches across hidden/minimized pauses and never plots missing values as fake zero.
         /// </summary>
         public sealed class LiveAreaChart : Border {
+            struct TimedPoint {
+                public DateTime Utc;
+                public double? A;
+                public double? B;
+            }
+
             readonly Canvas canvas = new Canvas { ClipToBounds = true };
-            readonly Queue<double> seriesA = new Queue<double>();
-            readonly Queue<double> seriesB = new Queue<double>();
+            readonly List<TimedPoint> points = new List<TimedPoint>();
             readonly string colorA, colorB;
-            const int MaxPoints = 32;
+            const double WindowSeconds = 60.0;
+            const double GapThresholdSeconds = 5.5;
 
             public LiveAreaChart(string hexA, string hexB, double height = 148) {
                 colorA = hexA;
@@ -36,18 +39,12 @@ namespace MateLite.UI {
                 SizeChanged += delegate { Render(); };
             }
 
-            public void Push(double valA, double valB) {
-                seriesA.Enqueue(valA < 0 || double.IsNaN(valA) ? 0 : valA);
-                seriesB.Enqueue(valB < 0 || double.IsNaN(valB) ? 0 : valB);
-                while (seriesA.Count > MaxPoints) seriesA.Dequeue();
-                while (seriesB.Count > MaxPoints) seriesB.Dequeue();
-                Render();
-            }
-
-            public void SeedDemoIfEmpty(double a, double b) {
-                if (seriesA.Count > 0) return;
-                seriesA.Enqueue(Math.Max(0, a));
-                seriesB.Enqueue(Math.Max(0, b));
+            public void Push(DateTime utc, double valA, double valB) {
+                double? a = valA >= 0 && !double.IsNaN(valA) ? (double?)valA : null;
+                double? b = valB >= 0 && !double.IsNaN(valB) ? (double?)valB : null;
+                points.Add(new TimedPoint { Utc = utc, A = a, B = b });
+                DateTime cutoff = utc.AddSeconds(-WindowSeconds - 4);
+                points.RemoveAll(p => p.Utc < cutoff);
                 Render();
             }
 
@@ -63,29 +60,28 @@ namespace MateLite.UI {
                 if (plotW <= 10 || plotH <= 10) return;
 
                 double peak = 20.0;
-                foreach (var v in seriesA) if (v > peak) peak = v;
-                foreach (var v in seriesB) if (v > peak) peak = v;
+                foreach (var p in points) {
+                    if (p.A.HasValue && p.A.Value > peak) peak = p.A.Value;
+                    if (p.B.HasValue && p.B.Value > peak) peak = p.B.Value;
+                }
                 double maxY = Math.Ceiling(peak / 10.0) * 10.0;
                 if (maxY < 20) maxY = 20;
 
-                // Horizontal grid lines & Y axis labels
                 for (int i = 0; i <= 3; i++) {
                     double frac = i / 3.0;
                     double y = padT + plotH * (1.0 - frac);
-                    var line = new Line {
+                    canvas.Children.Add(new Line {
                         X1 = padL, X2 = padL + plotW, Y1 = y, Y2 = y,
                         Stroke = Theme.Brush("#1E283B"),
                         StrokeThickness = 1,
                         StrokeDashArray = i == 0 ? null : new DoubleCollection { 3, 4 }
-                    };
-                    canvas.Children.Add(line);
+                    });
                     var lbl = Theme.Mono(((int)Math.Round(maxY * frac)) + "%", 10, Theme.Subtle);
                     Canvas.SetLeft(lbl, 0);
                     Canvas.SetTop(lbl, y - 7);
                     canvas.Children.Add(lbl);
                 }
 
-                // Time axis hints
                 var tLeft = Theme.Mono("-60s", 10, Theme.Subtle);
                 Canvas.SetLeft(tLeft, padL); Canvas.SetTop(tLeft, padT + plotH + 3);
                 canvas.Children.Add(tLeft);
@@ -93,60 +89,71 @@ namespace MateLite.UI {
                 Canvas.SetLeft(tRight, padL + plotW - 24); Canvas.SetTop(tRight, padT + plotH + 3);
                 canvas.Children.Add(tRight);
 
-                DrawSeries(seriesB.ToArray(), colorB, padL, padT, plotW, plotH, maxY);
-                DrawSeries(seriesA.ToArray(), colorA, padL, padT, plotW, plotH, maxY);
+                if (points.Count == 0) return;
+                DateTime latest = points[points.Count - 1].Utc;
+                DrawSeries(latest, false, colorB, padL, padT, plotW, plotH, maxY);
+                DrawSeries(latest, true, colorA, padL, padT, plotW, plotH, maxY);
             }
 
-            void DrawSeries(double[] vals, string hex, double padL, double padT, double plotW, double plotH, double maxY) {
-                if (vals.Length == 0) return;
-                var pts = new PointCollection();
-                int count = vals.Length;
-                for (int i = 0; i < count; i++) {
-                    double x = count == 1 ? padL + plotW : padL + plotW * (MaxPoints - count + i) / (double)(MaxPoints - 1);
-                    double y = padT + plotH * (1.0 - Math.Min(1.0, Math.Max(0.0, vals[i] / maxY)));
-                    pts.Add(new Point(x, y));
-                }
-                if (count == 1) {
-                    pts.Insert(0, new Point(padL + plotW - 14, pts[0].Y));
+            void DrawSeries(DateTime latest, bool useA, string hex, double padL, double padT, double plotW, double plotH, double maxY) {
+                var segments = new List<PointCollection>();
+                PointCollection cur = null;
+                DateTime? prevUtc = null;
+
+                foreach (var p in points) {
+                    double age = (latest - p.Utc).TotalSeconds;
+                    if (age > WindowSeconds || age < 0) continue;
+                    double? v = useA ? p.A : p.B;
+                    if (!v.HasValue) {
+                        cur = null; prevUtc = null; continue;
+                    }
+                    if (prevUtc.HasValue && (p.Utc - prevUtc.Value).TotalSeconds > GapThresholdSeconds) {
+                        cur = null;
+                    }
+                    if (cur == null) {
+                        cur = new PointCollection();
+                        segments.Add(cur);
+                    }
+                    double x = padL + plotW * (1.0 - age / WindowSeconds);
+                    double y = padT + plotH * (1.0 - Math.Min(1.0, Math.Max(0.0, v.Value / maxY)));
+                    cur.Add(new Point(x, y));
+                    prevUtc = p.Utc;
                 }
 
-                // Gradient area fill
-                var areaPts = new PointCollection(pts);
-                areaPts.Add(new Point(pts[pts.Count - 1].X, padT + plotH));
-                areaPts.Add(new Point(pts[0].X, padT + plotH));
                 var baseCol = (Color)ColorConverter.ConvertFromString(hex);
                 var fill = new LinearGradientBrush(
-                    Color.FromArgb(62, baseCol.R, baseCol.G, baseCol.B),
-                    Color.FromArgb(0, baseCol.R, baseCol.G, baseCol.B),
-                    90);
+                    Color.FromArgb(58, baseCol.R, baseCol.G, baseCol.B),
+                    Color.FromArgb(0, baseCol.R, baseCol.G, baseCol.B), 90);
                 fill.Freeze();
-                canvas.Children.Add(new Polygon { Points = areaPts, Fill = fill });
 
-                // Crisp stroke line
-                canvas.Children.Add(new Polyline {
-                    Points = pts,
-                    Stroke = Theme.Brush(hex),
-                    StrokeThickness = 2.0,
-                    StrokeLineJoin = PenLineJoin.Round
-                });
-
-                // Glowing latest point dot
-                var last = pts[pts.Count - 1];
-                var dot = new Ellipse {
-                    Width = 6, Height = 6,
-                    Fill = Theme.Brush(hex),
-                    Stroke = Theme.Brush(Theme.WellBg),
-                    StrokeThickness = 1.5
-                };
-                Canvas.SetLeft(dot, last.X - 3);
-                Canvas.SetTop(dot, last.Y - 3);
-                canvas.Children.Add(dot);
+                foreach (var seg in segments) {
+                    if (seg.Count == 0) continue;
+                    if (seg.Count >= 2) {
+                        var areaPts = new PointCollection(seg);
+                        areaPts.Add(new Point(seg[seg.Count - 1].X, padT + plotH));
+                        areaPts.Add(new Point(seg[0].X, padT + plotH));
+                        canvas.Children.Add(new Polygon { Points = areaPts, Fill = fill });
+                        canvas.Children.Add(new Polyline {
+                            Points = seg,
+                            Stroke = Theme.Brush(hex),
+                            StrokeThickness = 2.0,
+                            StrokeLineJoin = PenLineJoin.Round
+                        });
+                    }
+                    var last = seg[seg.Count - 1];
+                    var dot = new Ellipse {
+                        Width = 6, Height = 6,
+                        Fill = Theme.Brush(hex),
+                        Stroke = Theme.Brush(Theme.WellBg),
+                        StrokeThickness = 1.5
+                    };
+                    Canvas.SetLeft(dot, last.X - 3);
+                    Canvas.SetTop(dot, last.Y - 3);
+                    canvas.Children.Add(dot);
+                }
             }
         }
 
-        /// <summary>
-        /// Compact sparkline inside KPI cards.
-        /// </summary>
         public sealed class Sparkline : Canvas {
             readonly Queue<double> values = new Queue<double>();
             readonly string hex;
@@ -160,7 +167,8 @@ namespace MateLite.UI {
             }
 
             public void Push(double v) {
-                values.Enqueue(v < 0 || double.IsNaN(v) ? 0 : v);
+                if (v < 0 || double.IsNaN(v)) return;
+                values.Enqueue(v);
                 while (values.Count > Max) values.Dequeue();
                 Redraw();
             }
@@ -188,28 +196,25 @@ namespace MateLite.UI {
         }
 
         /// <summary>
-        /// Visual CPU physical core allocation grid (e.g., C0..C5 Game Exclusive vs C6..C7 Isolated).
+        /// Renders REAL physical core groups (supports hybrid P/E cores & multi-group CPUs, accurate "优先核" copy, fixes L-03).
         /// </summary>
         public static WrapPanel CoreTopologyGrid(CpuTopologyInfo topo, bool active) {
             var wrap = new WrapPanel { Margin = new Thickness(0, 8, 0, 2) };
-            int phys = Math.Max(1, Math.Min(32, topo.PhysicalCores));
-            int threadsPerCore = Math.Max(1, topo.LogicalProcessors / phys);
-            var isoSet = new HashSet<int>(topo.IsolatedLogicalIds);
-
-            for (int c = 0; c < phys; c++) {
-                int firstLogical = c * threadsPerCore;
-                bool isIso = isoSet.Contains(firstLogical);
+            var groups = topo.CoreGroups.Take(32).ToList();
+            foreach (var g in groups) {
+                bool isIso = g.IsIsolated;
                 string bg = isIso ? (active ? Theme.IndigoSoft : "#181B30") : (active ? Theme.EmeraldSoft : "#111C24");
                 string bd = isIso ? (active ? Theme.Indigo : "#333A63") : (active ? Theme.Emerald : "#1F3642");
                 string fg = isIso ? (active ? Theme.Indigo : "#A5B4FC") : (active ? Theme.Emerald : Theme.InkSoft);
-                string role = isIso ? "隔离区" : "游戏核";
+                string role = isIso ? (topo.IsHybrid ? "E-隔离" : "隔离区") : (topo.IsHybrid ? "P-优先" : "优先核");
 
                 var st = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-                st.Children.Add(Theme.Mono("C" + c, 11.5, fg, true));
+                st.Children.Add(Theme.Mono("C" + g.CoreIndex, 11.5, fg, true));
                 var rt = Theme.Text(role, 9.5, isIso ? Theme.Muted : Theme.Subtle);
                 rt.HorizontalAlignment = HorizontalAlignment.Center;
                 st.Children.Add(rt);
 
+                string lidList = string.Join(",", g.LogicalIds);
                 wrap.Children.Add(new Border {
                     Width = 52,
                     Height = 38,
@@ -220,20 +225,17 @@ namespace MateLite.UI {
                     BorderThickness = new Thickness(1),
                     Child = st,
                     ToolTip = isIso
-                        ? string.Format("物理核 C{0}：后台隔离区（伴侣网页渲染 / VTS / 面捕）", c)
-                        : string.Format("物理核 C{0}：游戏独占清洁区（保护帧时间与 3D V-Cache）", c)
+                        ? string.Format("物理核 C{0}（组 {1} · 逻辑核 {2}）：后台软隔离区（伴侣网页渲染 / VTS / 面捕）", g.CoreIndex, g.ProcessorGroup, lidList)
+                        : string.Format("物理核 C{0}（组 {1} · 逻辑核 {2}）：游戏优先核（减少后台进程抢占）", g.CoreIndex, g.ProcessorGroup, lidList)
                 });
             }
             return wrap;
         }
 
-        /// <summary>
-        /// Inline horizontal meter bar for bottleneck breakdown table.
-        /// </summary>
-        public static Grid InlineMeter(double value, double maxScale, string unit, string barHex) {
+        public static Grid InlineMeter(double value, double maxScale, string unit, string barHex, bool failed = false) {
             var g = new Grid { VerticalAlignment = VerticalAlignment.Center };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
 
             var track = new Border {
                 Height = 6,
@@ -242,7 +244,7 @@ namespace MateLite.UI {
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 8, 0)
             };
-            if (value > 0) {
+            if (!failed && value > 0) {
                 double frac = Math.Min(1.0, Math.Max(0.03, value / maxScale));
                 var innerGrid = new Grid();
                 innerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(frac, GridUnitType.Star) });
@@ -255,7 +257,8 @@ namespace MateLite.UI {
             Grid.SetColumn(track, 0);
             g.Children.Add(track);
 
-            var lbl = Theme.Mono(BenchStorage.Fmt(value, unit), 12, value >= 0 ? Theme.InkSoft : Theme.Subtle, value >= 4.0);
+            string text = failed ? "采失败" : BenchStorage.Fmt(value, unit);
+            var lbl = Theme.Mono(text, 11.5, failed ? Theme.Amber : (value >= 0 ? Theme.InkSoft : Theme.Subtle), !failed && value >= 4.0);
             lbl.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetColumn(lbl, 1);
             g.Children.Add(lbl);
@@ -263,7 +266,7 @@ namespace MateLite.UI {
         }
 
         /// <summary>
-        /// Visual grouped horizontal bar chart comparing Baseline A vs Comparison B.
+        /// Visual grouped bar comparison with explicit OBS metrics and condition-parity warnings (fixes H-09 & M-16).
         /// </summary>
         public static StackPanel ComparisonChart(BenchSummary a, BenchSummary b) {
             var root = new StackPanel();
@@ -272,40 +275,56 @@ namespace MateLite.UI {
                 return root;
             }
 
-            // Legend header
-            var leg = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
-            leg.Children.Add(LegendDot("#475569", "基线 A：" + a.Id + (string.IsNullOrEmpty(a.Label) ? "" : " · " + a.Label)));
-            var lb = LegendDot(Theme.Cyan, "对比 B：" + b.Id + (string.IsNullOrEmpty(b.Label) ? "" : " · " + b.Label));
+            var warnings = BenchStorage.CheckParityWarnings(a, b);
+            if (warnings.Count > 0) {
+                var warnBox = new Border {
+                    Background = Theme.Brush(Theme.AmberSoft),
+                    BorderBrush = Theme.Brush(Theme.Amber),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(12, 7, 12, 7),
+                    Margin = new Thickness(0, 0, 0, 12),
+                    Child = Theme.Text("条件提示（仅供参考，不可作为严格因果结论）：" + string.Join("；", warnings), 11.5, Theme.Amber, true)
+                };
+                root.Children.Add(warnBox);
+            }
+
+            var leg = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+            leg.Children.Add(LegendDot("#475569", string.Format("基线 A：{0} [{1}] ({2:F1}s)", a.Id, a.StreamApp, a.DurationSeconds)));
+            var lb = LegendDot(Theme.Cyan, string.Format("对比 B：{0} [{1}] ({2:F1}s)", b.Id, b.StreamApp, b.DurationSeconds));
             lb.Margin = new Thickness(18, 0, 0, 0);
             leg.Children.Add(lb);
             root.Children.Add(leg);
 
             var rows = new List<Tuple<string, double, double, string, bool>> {
-                Tuple.Create("直播链路 CPU", a.StreamCpuTotal, b.StreamCpuTotal, "%", false),
-                Tuple.Create("直播链路 GPU 3D", a.Stream3DTotal, b.Stream3DTotal, "%", false),
+                Tuple.Create("直播链路合计 CPU", a.StreamCpuTotal, b.StreamCpuTotal, "%", false),
+                Tuple.Create("直播链路合计 3D", a.Stream3DTotal, b.Stream3DTotal, "%", false),
                 Tuple.Create("采集合成 3D", a.MediaSdk3D, b.MediaSdk3D, "%", false),
                 Tuple.Create("伴侣界面 CPU", a.MateUiCpu, b.MateUiCpu, "%", false),
+                Tuple.Create("OBS CPU", a.ObsCpu, b.ObsCpu, "%", false),
+                Tuple.Create("OBS 3D", a.Obs3D, b.Obs3D, "%", false),
                 Tuple.Create("VTS + 面捕 CPU", SumPos(a.VtsCpu, a.FaceCpu), SumPos(b.VtsCpu, b.FaceCpu), "%", false),
                 Tuple.Create("VTS + 面捕 3D", SumPos(a.Vts3D, a.Face3D), SumPos(b.Vts3D, b.Face3D), "%", false),
                 Tuple.Create("系统总 CPU", a.SystemCpu, b.SystemCpu, "%", false),
-                Tuple.Create("整卡 GPU 3D", a.TotalGpu3D, b.TotalGpu3D, "%", false)
+                Tuple.Create("整卡 GPU 活跃率", a.NvmlGpuActive, b.NvmlGpuActive, "%", false)
             };
             if (a.AvgFps > 0 && b.AvgFps > 0) {
                 rows.Add(Tuple.Create("游戏平均帧率", a.AvgFps, b.AvgFps, " FPS", true));
                 rows.Add(Tuple.Create("游戏 1% Low", a.Low1Fps, b.Low1Fps, " FPS", true));
+                rows.Add(Tuple.Create("P99 帧时间", a.P99FrameMs, b.P99FrameMs, " ms", false));
             }
 
             foreach (var r in rows) {
                 if (r.Item2 < 0 && r.Item3 < 0) continue;
                 double va = Math.Max(0, r.Item2), vb = Math.Max(0, r.Item3);
                 double max = Math.Max(1.0, Math.Max(va, vb) * 1.15);
-                double diff = (r.Item2 >= 0 && r.Item3 >= 0) ? (r.Item3 - r.Item2) : 0;
                 bool hasDiff = r.Item2 >= 0 && r.Item3 >= 0;
+                double diff = hasDiff ? (r.Item3 - r.Item2) : 0;
                 bool meaningful = hasDiff && Math.Abs(diff) >= (r.Item4 == "%" ? 0.3 : 1.0);
                 bool improved = r.Item5 ? diff > 0 : diff < 0;
 
                 var rowGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
-                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
                 rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
 
@@ -337,7 +356,7 @@ namespace MateLite.UI {
         static Grid SingleBar(double val, double max, string hex, string label) {
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
 
             var track = new Border { Height = 8, CornerRadius = new CornerRadius(4), Background = Theme.Brush("#171F30"), VerticalAlignment = VerticalAlignment.Center };
             double frac = Math.Min(1.0, Math.Max(0.02, val / max));

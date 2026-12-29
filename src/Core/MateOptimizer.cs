@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -14,6 +15,8 @@ namespace MateLite.Core {
         public string Resolution = "—";
         public int Fps;
         public string Encoder = "—";
+        public string EncoderCore = "—";
+        public bool IsNvenc;
         public string Preset = "—";
         public int Bitrate;
         public bool LookAhead;
@@ -31,11 +34,12 @@ namespace MateLite.Core {
     }
 
     /// <summary>
-    /// Version-agnostic, transaction-safe optimizer for Douyin Live Companion (webcast_mate).
-    /// Zero hardcoded version strings, zero Program Files DLL moving.
+    /// Version-agnostic, structured-JSON transactional optimizer for Douyin Live Companion (fixes H-05, H-06, H-07, H-08).
+    /// Zero global regex edits; strict path, encoder, and numeric validation.
     /// </summary>
     public static class MateOptimizer {
-        const string Scope = "mate";
+        public const string Scope = "mate";
+        static readonly string[] HigherNvencPresets = { "p5", "p6", "p7" };
 
         static string SettingsPath(string appData) { return Path.Combine(appData, @"storage\settings.json"); }
         static string AtomPath(string appData) { return Path.Combine(appData, @"storage\live-atom-settings.json"); }
@@ -57,29 +61,42 @@ namespace MateLite.Core {
             return AppPaths.IsProcessRunning("直播伴侣", "MediaSDK_Server", "直播伴侣 Launcher");
         }
 
+        static JavaScriptSerializer NewJson() {
+            return new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+        }
+
+        static bool IsNvencEncoder(Dictionary<string, object> d) {
+            if (d == null) return false;
+            string core = StrOf(d, "encoderCore", "");
+            string enc = StrOf(d, "newVideoEnc", StrOf(d, "videoEnc", ""));
+            return core.IndexOf("NVENC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   enc.IndexOf("NVENC", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static MateAudit Inspect(string customAppData = null) {
             string appData = customAppData ?? AppPaths.MateAppData;
             var a = new MateAudit();
             string verDir;
             a.Version = AppPaths.FindMateActiveVersion(out verDir);
             a.Installed = Directory.Exists(appData) && File.Exists(SettingsPath(appData));
-            a.HasBackup = BackupStore.HasAnyBackup(Scope);
+            a.HasBackup = BackupStore.HasAnySnapshot(Scope);
             a.SpoutPluginAvailable = AppPaths.IsMateSpoutPluginPresent();
             if (!a.Installed) return a;
 
-            var js = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            var js = NewJson();
 
-            // 1. settings.json
             try {
                 var s = js.Deserialize<Dictionary<string, object>>(ReadText(SettingsPath(appData)));
                 if (s != null) {
-                    if (s.ContainsKey("resolution") && s["resolution"] is System.Collections.IList) {
-                        var list = (System.Collections.IList)s["resolution"];
+                    if (s.ContainsKey("resolution") && s["resolution"] is IList) {
+                        var list = (IList)s["resolution"];
                         if (list.Count >= 2) a.Resolution = list[0] + " × " + list[1];
                     }
                     a.Fps = IntOf(s, "fps", 0);
                     a.Bitrate = IntOf(s, "bitrate", 0);
-                    a.Encoder = StrOf(s, "newVideoEnc", StrOf(s, "encoderCore", "—"));
+                    a.EncoderCore = StrOf(s, "encoderCore", "—");
+                    a.Encoder = StrOf(s, "newVideoEnc", a.EncoderCore);
+                    a.IsNvenc = IsNvencEncoder(s);
                     a.Preset = StrOf(s, "preset", "—");
                     a.LookAhead = BoolOf(s, "lookAhead", false);
                     a.PsychoVisual = BoolOf(s, "psychoVisualTuning", false);
@@ -88,56 +105,47 @@ namespace MateLite.Core {
                 }
             } catch { }
 
-            // 2. mateLabStore.json
             try {
                 if (File.Exists(MateLabPath(appData))) {
                     var root = js.Deserialize<Dictionary<string, object>>(ReadText(MateLabPath(appData)));
-                    var lab = root != null && root.ContainsKey("mateLabStore") ? root["mateLabStore"] as Dictionary<string, object> : null;
-                    if (lab != null) {
-                        a.EnabledAiCount = AiKeys.Count(k => BoolOf(lab, k, false));
-                    }
+                    var lab = GetDict(root, "mateLabStore");
+                    if (lab != null) a.EnabledAiCount = AiKeys.Count(k => BoolOf(lab, k, false));
                 }
             } catch { }
 
-            // 3. messageStyleStore.json
             try {
                 if (File.Exists(MessagePath(appData))) {
                     var root = js.Deserialize<Dictionary<string, object>>(ReadText(MessagePath(appData)));
-                    var ms = root != null && root.ContainsKey("messageStyleStore") ? root["messageStyleStore"] as Dictionary<string, object> : null;
-                    var nm = ms != null && ms.ContainsKey("newMessageSetting") ? ms["newMessageSetting"] as Dictionary<string, object> : null;
-                    if (nm != null) {
-                        a.EnabledGiftAnimCount = GiftKeys.Count(k => BoolOf(nm, k, false));
-                    }
+                    var nm = GetDict(GetDict(root, "messageStyleStore"), "newMessageSetting");
+                    if (nm != null) a.EnabledGiftAnimCount = GiftKeys.Count(k => BoolOf(nm, k, false));
                 }
             } catch { }
 
-            // 4. sourceStore.json
             try {
                 if (File.Exists(SourcePath(appData))) {
                     var root = js.Deserialize<Dictionary<string, object>>(ReadText(SourcePath(appData)));
-                    var ss = root != null && root.ContainsKey("sourceStore") ? root["sourceStore"] as Dictionary<string, object> : null;
-                    var scenes = ss != null && ss.ContainsKey("sceneSource") ? ss["sceneSource"] as Dictionary<string, object> : null;
-                    string curId = ss != null && ss.ContainsKey("currentScene") ? ss["currentScene"] as string : null;
-                    if (scenes != null && curId != null && scenes.ContainsKey(curId)) {
-                        var sc = scenes[curId] as Dictionary<string, object>;
+                    var ss = GetDict(root, "sourceStore");
+                    var scenes = GetDict(ss, "sceneSource");
+                    string curId = StrOf(ss, "currentScene", "");
+                    var sc = GetDict(scenes, curId);
+                    if (sc != null) {
                         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         var labels = new List<string>();
                         foreach (var side in new[] { "data", "data2" }) {
-                            if (sc == null || !sc.ContainsKey(side)) continue;
-                            var d = sc[side] as Dictionary<string, object>;
+                            var d = GetDict(sc, side);
                             if (d == null) continue;
                             foreach (var item in d.Values.OfType<Dictionary<string, object>>()) {
                                 if (!Equals(item.ContainsKey("type") ? item["type"] : null, "game")) continue;
-                                var pl = item.ContainsKey("payload") ? item["payload"] as Dictionary<string, object> : null;
-                                if (pl == null || !pl.ContainsKey("exe")) continue;
-                                string exe = Path.GetFileName(pl["exe"] as string ?? "");
+                                var pl = GetDict(item, "payload");
+                                string exe = Path.GetFileName(StrOf(pl, "exe", ""));
                                 if (string.IsNullOrEmpty(exe)) continue;
                                 a.GameSourceCount++;
                                 if (!seen.Add(exe)) a.DuplicateGameSources++;
                                 if (item.ContainsKey("visible") && Equals(item["visible"], false)) a.HiddenGameSources++;
                                 bool lim = BoolOf(pl, "fpsLimit", false);
-                                int fps = IntOf(pl, "fps", 0);
-                                labels.Add(string.Format("{0}({1})", Path.GetFileNameWithoutExtension(exe), lim ? fps + "fps" : "未限帧"));
+                                double fps = DoubleOf(pl, "fps", 0);
+                                labels.Add(string.Format("{0}({1})", Path.GetFileNameWithoutExtension(exe),
+                                    lim ? fps.ToString("0.##") + "fps" : "未限帧"));
                             }
                         }
                         a.CaptureSummary = labels.Count > 0 ? string.Join(" · ", labels) : "当前画布无游戏捕获源";
@@ -148,108 +156,185 @@ namespace MateLite.Core {
             return a;
         }
 
-        public static string Apply(AppConfig cfg, string customAppData = null, bool skipProcessCheck = false) {
-            if (!skipProcessCheck && IsMateRunning())
-                throw new Exception("请先完全退出「抖音直播伴侣」，再应用配置优化（避免伴侣退出时覆盖配置文件）。");
-
+        /// <summary>
+        /// Plans all structured JSON edits in memory without writing to disk (enables cross-file transactions).
+        /// </summary>
+        public static List<PlannedFileWrite> PlanWrites(AppConfig cfg, string customAppData, out List<string> changeNotes) {
             string appData = customAppData ?? AppPaths.MateAppData;
+            changeNotes = new List<string>();
+            var planned = new List<PlannedFileWrite>();
             if (!File.Exists(SettingsPath(appData)))
                 throw new Exception("未找到直播伴侣配置文件：" + SettingsPath(appData));
 
-            var changes = new List<string>();
+            var js = NewJson();
+            int outputFps = 0;
 
-            // 1. settings.json: preset p6 -> p4, lookAhead/psycho off, useEffectComposer/useLynxFlyMicGift off
-            string settingsRaw = ReadText(SettingsPath(appData));
-            string settingsNext = settingsRaw;
-            if (cfg.OptimizeNvencPreset) {
-                settingsNext = ReplaceJsonString(settingsNext, "preset", "p4");
-                settingsNext = ReplaceJsonBool(settingsNext, "lookAhead", false);
-                settingsNext = ReplaceJsonBool(settingsNext, "psychoVisualTuning", false);
+            // 1. settings.json (top-level properties ONLY, H-07)
+            var settingsDict = js.Deserialize<Dictionary<string, object>>(ReadText(SettingsPath(appData)));
+            if (settingsDict == null) throw new InvalidDataException("settings.json 格式无效");
+            outputFps = IntOf(settingsDict, "fps", 0);
+            bool settingsChanged = false;
+
+            if (cfg.OptimizeNvencPreset && IsNvencEncoder(settingsDict)) {
+                string curPreset = StrOf(settingsDict, "preset", "").ToLowerInvariant();
+                if (HigherNvencPresets.Contains(curPreset)) {
+                    settingsDict["preset"] = "p4";
+                    settingsChanged = true;
+                    changeNotes.Add("NVENC 预设 " + curPreset + "→p4");
+                }
+                if (settingsDict.ContainsKey("lookAhead") && settingsDict["lookAhead"] is bool && (bool)settingsDict["lookAhead"]) {
+                    settingsDict["lookAhead"] = false;
+                    settingsChanged = true;
+                }
+                if (settingsDict.ContainsKey("psychoVisualTuning") && settingsDict["psychoVisualTuning"] is bool && (bool)settingsDict["psychoVisualTuning"]) {
+                    settingsDict["psychoVisualTuning"] = false;
+                    settingsChanged = true;
+                }
             }
             if (cfg.DisableEffectComposer) {
-                settingsNext = ReplaceJsonBool(settingsNext, "useEffectComposer", false);
-                settingsNext = ReplaceJsonBool(settingsNext, "useLynxFlyMicGift", false);
+                bool effChanged = false;
+                if (settingsDict.ContainsKey("useEffectComposer") && settingsDict["useEffectComposer"] is bool && (bool)settingsDict["useEffectComposer"]) {
+                    settingsDict["useEffectComposer"] = false;
+                    effChanged = true;
+                }
+                if (settingsDict.ContainsKey("useLynxFlyMicGift") && settingsDict["useLynxFlyMicGift"] is bool && (bool)settingsDict["useLynxFlyMicGift"]) {
+                    settingsDict["useLynxFlyMicGift"] = false;
+                    effChanged = true;
+                }
+                if (effChanged) {
+                    settingsChanged = true;
+                    changeNotes.Add("停用冗余特效合成器");
+                }
             }
-            if (settingsNext != settingsRaw) {
-                ValidateJson(settingsNext);
-                BackupStore.AtomicWriteUtf8(Scope, "settings.json", SettingsPath(appData), settingsNext);
-                if (cfg.OptimizeNvencPreset) changes.Add("NVENC 预设→p4");
-                if (cfg.DisableEffectComposer) changes.Add("停用冗余特效合成器");
+            if (settingsChanged) {
+                planned.Add(MakeWrite("settings.json", SettingsPath(appData), js.Serialize(settingsDict)));
             }
 
-            // 2. live-atom-settings.json: sync VIDEO.0.videoCoderSetting preset -> p4
+            // 2. live-atom-settings.json (ONLY VIDEO["0"]["videoCoderSetting"] when NVENC + preset in p5/p6/p7, H-07)
             if (cfg.OptimizeNvencPreset && File.Exists(AtomPath(appData))) {
-                string atomRaw = ReadText(AtomPath(appData));
-                string atomNext = Regex.Replace(atomRaw, "(\"preset\"\\s*:\\s*\")p[567](\")", "${1}p4${2}");
-                atomNext = ReplaceJsonBool(atomNext, "lookAhead", false);
-                atomNext = ReplaceJsonBool(atomNext, "psychoVisualTuning", false);
-                if (atomNext != atomRaw) {
-                    ValidateJson(atomNext);
-                    BackupStore.AtomicWriteUtf8(Scope, "live-atom-settings.json", AtomPath(appData), atomNext);
+                var atomRoot = js.Deserialize<Dictionary<string, object>>(ReadText(AtomPath(appData)));
+                var mainCoder = GetDict(GetDict(GetDict(atomRoot, "VIDEO"), "0"), "videoCoderSetting");
+                if (mainCoder != null && IsNvencEncoder(mainCoder)) {
+                    bool atomChanged = false;
+                    string curPreset = StrOf(mainCoder, "preset", "").ToLowerInvariant();
+                    if (HigherNvencPresets.Contains(curPreset)) {
+                        mainCoder["preset"] = "p4";
+                        atomChanged = true;
+                    }
+                    if (mainCoder.ContainsKey("lookAhead") && mainCoder["lookAhead"] is bool && (bool)mainCoder["lookAhead"]) {
+                        mainCoder["lookAhead"] = false;
+                        atomChanged = true;
+                    }
+                    if (mainCoder.ContainsKey("psychoVisualTuning") && mainCoder["psychoVisualTuning"] is bool && (bool)mainCoder["psychoVisualTuning"]) {
+                        mainCoder["psychoVisualTuning"] = false;
+                        atomChanged = true;
+                    }
+                    if (atomChanged) {
+                        planned.Add(MakeWrite("live-atom-settings.json", AtomPath(appData), js.Serialize(atomRoot)));
+                    }
                 }
             }
 
-            // 3. mateLabStore.json & messageStyleStore.json
+            // 3. mateLabStore.json & messageStyleStore.json (strict path-constrained bool keys, H-07)
             if (cfg.DisableAiAndGifts) {
                 if (File.Exists(MateLabPath(appData))) {
-                    string raw = ReadText(MateLabPath(appData));
-                    string next = raw;
-                    foreach (var k in AiKeys) next = ReplaceJsonBool(next, k, false);
-                    if (next != raw) {
-                        ValidateJson(next);
-                        BackupStore.AtomicWriteUtf8(Scope, "mateLabStore.json", MateLabPath(appData), next);
-                        changes.Add("关闭 5 项 AI 流");
+                    var labRoot = js.Deserialize<Dictionary<string, object>>(ReadText(MateLabPath(appData)));
+                    var lab = GetDict(labRoot, "mateLabStore");
+                    if (lab != null) {
+                        bool labChanged = false;
+                        foreach (var k in AiKeys) {
+                            if (lab.ContainsKey(k) && lab[k] is bool && (bool)lab[k]) {
+                                lab[k] = false;
+                                labChanged = true;
+                            }
+                        }
+                        if (labChanged) {
+                            planned.Add(MakeWrite("mateLabStore.json", MateLabPath(appData), js.Serialize(labRoot)));
+                            changeNotes.Add("关闭后台 AI 流");
+                        }
                     }
                 }
                 if (File.Exists(MessagePath(appData))) {
-                    string raw = ReadText(MessagePath(appData));
-                    string next = raw;
-                    foreach (var k in GiftKeys) next = ReplaceJsonBool(next, k, false);
-                    if (next != raw) {
-                        ValidateJson(next);
-                        BackupStore.AtomicWriteUtf8(Scope, "messageStyleStore.json", MessagePath(appData), next);
-                        changes.Add("关闭花哨礼物与活动动效");
+                    var msgRoot = js.Deserialize<Dictionary<string, object>>(ReadText(MessagePath(appData)));
+                    var nm = GetDict(GetDict(msgRoot, "messageStyleStore"), "newMessageSetting");
+                    if (nm != null) {
+                        bool msgChanged = false;
+                        foreach (var k in GiftKeys) {
+                            if (nm.ContainsKey(k) && nm[k] is bool && (bool)nm[k]) {
+                                nm[k] = false;
+                                msgChanged = true;
+                            }
+                        }
+                        if (msgChanged) {
+                            planned.Add(MakeWrite("messageStyleStore.json", MessagePath(appData), js.Serialize(msgRoot)));
+                            changeNotes.Add("关闭花哨礼物与活动动效");
+                        }
                     }
                 }
             }
 
-            // 4. sourceStore.json: align game & VTS capture FPS to 60 if output is 60
-            if (cfg.AlignCapture60 && File.Exists(SourcePath(appData))) {
-                string raw = ReadText(SourcePath(appData));
-                string next = AlignGameCaptureFps(raw, cfg.GameProcess + ".exe", cfg.UseLive2D ? "VTube Studio.exe" : null, 60);
-                if (next != raw) {
-                    ValidateJson(next);
-                    BackupStore.AtomicWriteUtf8(Scope, "sourceStore.json", SourcePath(appData), next);
-                    changes.Add("捕获对齐 60 FPS");
+            // 4. sourceStore.json (structured walk of currentScene game sources, matched to actual output fps, H-08)
+            if (cfg.AlignCapture60 && (outputFps == 30 || outputFps == 60) && File.Exists(SourcePath(appData))) {
+                var srcRoot = js.Deserialize<Dictionary<string, object>>(ReadText(SourcePath(appData)));
+                var ss = GetDict(srcRoot, "sourceStore");
+                var scenes = GetDict(ss, "sceneSource");
+                string curId = StrOf(ss, "currentScene", "");
+                var sc = GetDict(scenes, curId);
+                if (sc != null) {
+                    var targets = new List<string>();
+                    if (!string.IsNullOrWhiteSpace(cfg.GameProcess)) targets.Add(cfg.GameProcess + ".exe");
+                    if (cfg.UseLive2D) targets.Add("VTube Studio.exe");
+
+                    bool srcChanged = false;
+                    foreach (var side in new[] { "data", "data2" }) {
+                        var d = GetDict(sc, side);
+                        if (d == null) continue;
+                        foreach (var item in d.Values.OfType<Dictionary<string, object>>()) {
+                            // Strictly match ONLY type == "game" (fixes H-08)
+                            if (!Equals(item.ContainsKey("type") ? item["type"] : null, "game")) continue;
+                            var pl = GetDict(item, "payload");
+                            if (pl == null) continue;
+                            string exe = Path.GetFileName(StrOf(pl, "exe", ""));
+                            if (string.IsNullOrEmpty(exe) || !targets.Any(t => string.Equals(t, exe, StringComparison.OrdinalIgnoreCase))) continue;
+
+                            bool curLim = BoolOf(pl, "fpsLimit", false);
+                            double curFps = DoubleOf(pl, "fps", -1);
+                            if (!curLim || Math.Abs(curFps - outputFps) > 0.001) {
+                                pl["fpsLimit"] = true;
+                                pl["fps"] = outputFps;
+                                srcChanged = true;
+                            }
+                        }
+                    }
+                    if (srcChanged) {
+                        planned.Add(MakeWrite("sourceStore.json", SourcePath(appData), js.Serialize(srcRoot)));
+                        changeNotes.Add("捕获对齐输出 " + outputFps + " FPS");
+                    }
                 }
             }
 
-            return changes.Count == 0 ? "伴侣配置已处于最优状态，无需重复写入。" : "已应用伴侣优化：" + string.Join(" · ", changes);
+            return planned;
         }
 
-        public static string RestoreAll(string customAppData = null, bool skipProcessCheck = false) {
+        public static string Apply(AppConfig cfg, string customAppData = null, bool skipProcessCheck = false) {
+            if (!skipProcessCheck && IsMateRunning())
+                throw new Exception("请先完全退出「抖音直播伴侣」，再应用配置优化。");
+            string appData = customAppData ?? AppPaths.MateAppData;
+            List<string> notes;
+            var planned = PlanWrites(cfg, appData, out notes);
+            if (planned.Count == 0) return "伴侣配置已处于目标状态，无需重复写入。";
+            BackupStore.CommitBatch(Scope, appData, planned);
+            return "已应用伴侣优化：" + string.Join(" · ", notes);
+        }
+
+        public static string RestoreLatest(string customAppData = null, bool skipProcessCheck = false) {
             if (!skipProcessCheck && IsMateRunning())
                 throw new Exception("请先完全退出「抖音直播伴侣」，再执行配置还原。");
-
             string appData = customAppData ?? AppPaths.MateAppData;
-            int count = 0;
-            var map = new[] {
-                Tuple.Create("settings.json", SettingsPath(appData)),
-                Tuple.Create("live-atom-settings.json", AtomPath(appData)),
-                Tuple.Create("mateLabStore.json", MateLabPath(appData)),
-                Tuple.Create("messageStyleStore.json", MessagePath(appData)),
-                Tuple.Create("sourceStore.json", SourcePath(appData))
-            };
-            foreach (var pair in map) {
-                if (BackupStore.RestoreOriginal(Scope, pair.Item1, pair.Item2)) count++;
-            }
-            return count == 0 ? "没有需要还原的伴侣配置备份。" : string.Format("已按原始备份字节级还原 {0} 个伴侣配置文件。", count);
+            int n = BackupStore.RestoreLatestSnapshot(Scope, appData);
+            return n == 0 ? "没有可还原的伴侣操作快照。" : string.Format("已还原最近一次优化前的 {0} 个伴侣配置文件（同时保留了还原前安全快照）。", n);
         }
 
-        /// <summary>
-        /// Safe ordered launcher: VTS first (if Live2D enabled and not running) -> wait -> Live Companion.
-        /// Eliminates the RTSS / VTS shared-texture transparency race condition.
-        /// </summary>
         public static string SafeLaunchSequence(bool useLive2D) {
             var notes = new List<string>();
             if (useLive2D && !AppPaths.IsProcessRunning("VTube Studio")) {
@@ -278,9 +363,6 @@ namespace MateLite.Core {
             return notes.Count == 0 ? "直播伴侣已在运行中。" : string.Join(" · ", notes);
         }
 
-        /// <summary>
-        /// Discovers candidate game exe names from Mate sourceStore + currently visible windows.
-        /// </summary>
         public static List<Tuple<string, string>> DiscoverGames() {
             var list = new List<Tuple<string, string>>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -294,7 +376,6 @@ namespace MateLite.Core {
                 if (seen.Add(key)) list.Add(Tuple.Create(key, label));
             };
 
-            // 1. From sourceStore.json
             try {
                 string sp = SourcePath(AppPaths.MateAppData);
                 if (File.Exists(sp)) {
@@ -305,7 +386,6 @@ namespace MateLite.Core {
                 }
             } catch { }
 
-            // 2. Running visible windows
             try {
                 string[] skip = { "explorer", "chrome", "msedge", "firefox", "ApplicationFrameHost", "TextInputHost", "SystemSettings", "Taskmgr", "obs64", "cmd", "powershell", "pwsh", "Code", "WeChat", "QQ" };
                 foreach (var p in Process.GetProcesses()) {
@@ -327,54 +407,48 @@ namespace MateLite.Core {
             return list;
         }
 
-        static string AlignGameCaptureFps(string json, string gameExe, string vtsExe, int fps) {
-            var targets = new[] { gameExe, vtsExe }.Where(x => !string.IsNullOrEmpty(x)).ToArray();
-            if (targets.Length == 0) return json;
-            // Match payload objects containing target exe, update fpsLimit:true and fps:60
-            return Regex.Replace(json, "\\{[^{}]*\"exe\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", m => {
-                string exe = Path.GetFileName(m.Groups[1].Value);
-                if (!targets.Any(t => string.Equals(t, exe, StringComparison.OrdinalIgnoreCase))) return m.Value;
-                string block = m.Value;
-                block = Regex.Replace(block, "(\"fpsLimit\"\\s*:\\s*)(true|false)", "${1}true");
-                block = Regex.Replace(block, "(\"fps\"\\s*:\\s*)\\d+", "${1}" + fps);
-                return block;
-            });
+        static PlannedFileWrite MakeWrite(string key, string path, string json) {
+            return new PlannedFileWrite {
+                Key = key,
+                TargetPath = path,
+                NewBytes = new UTF8Encoding(false).GetBytes(json)
+            };
         }
 
         static string ReadText(string path) {
             return new UTF8Encoding(false, true).GetString(File.ReadAllBytes(path)).TrimStart('\ufeff');
         }
 
-        static void ValidateJson(string json) {
-            new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 }.DeserializeObject(json);
-        }
-
-        static string ReplaceJsonString(string json, string key, string val) {
-            return Regex.Replace(json, "(\"" + Regex.Escape(key) + "\"\\s*:\\s*\")[^\"]*(\")", "${1}" + val + "${2}");
-        }
-
-        static string ReplaceJsonBool(string json, string key, bool val) {
-            return Regex.Replace(json, "(\"" + Regex.Escape(key) + "\"\\s*:\\s*)(true|false)\\b", "${1}" + (val ? "true" : "false"));
+        static Dictionary<string, object> GetDict(Dictionary<string, object> d, string k) {
+            object v;
+            return d != null && d.TryGetValue(k, out v) ? v as Dictionary<string, object> : null;
         }
 
         static int IntOf(Dictionary<string, object> d, string k, int def) {
             object v;
-            if (d.TryGetValue(k, out v) && v != null) {
-                int n;
-                if (int.TryParse(v.ToString(), out n)) return n;
+            if (d != null && d.TryGetValue(k, out v) && v != null) {
+                try { return Convert.ToInt32(v); } catch { }
+            }
+            return def;
+        }
+
+        static double DoubleOf(Dictionary<string, object> d, string k, double def) {
+            object v;
+            if (d != null && d.TryGetValue(k, out v) && v != null) {
+                try { return Convert.ToDouble(v); } catch { }
             }
             return def;
         }
 
         static bool BoolOf(Dictionary<string, object> d, string k, bool def) {
             object v;
-            if (d.TryGetValue(k, out v) && v is bool) return (bool)v;
+            if (d != null && d.TryGetValue(k, out v) && v is bool) return (bool)v;
             return def;
         }
 
         static string StrOf(Dictionary<string, object> d, string k, string def) {
             object v;
-            if (d.TryGetValue(k, out v) && v != null && !string.IsNullOrEmpty(v.ToString())) return v.ToString();
+            if (d != null && d.TryGetValue(k, out v) && v != null && !string.IsNullOrEmpty(v.ToString())) return v.ToString();
             return def;
         }
     }

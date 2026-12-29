@@ -7,7 +7,9 @@ using Microsoft.Win32;
 namespace MateLite.Core {
     public sealed class CpuCoreGroup {
         public int CoreIndex;
+        public ushort ProcessorGroup;
         public byte EfficiencyClass;
+        public bool IsIsolated;
         public List<int> LogicalIds = new List<int>();
     }
 
@@ -15,11 +17,11 @@ namespace MateLite.Core {
         public string BrandName = "Unknown CPU";
         public int PhysicalCores;
         public int LogicalProcessors;
+        public int ProcessorGroupCount = 1;
         public bool IsHybrid;
+        public List<CpuCoreGroup> CoreGroups = new List<CpuCoreGroup>();
         public int[] IsolatedLogicalIds = new int[0];
         public uint[] IsolatedCpuSetIds = new uint[0];
-        public ulong IsolatedAffinityMask;
-        public ulong AllCoresAffinityMask;
         public string StrategySummary = "";
         public string IsolatedRangeLabel = "";
     }
@@ -58,52 +60,57 @@ namespace MateLite.Core {
 
         public static CpuTopologyInfo Detect() {
             var info = new CpuTopologyInfo();
-            info.LogicalProcessors = Environment.ProcessorCount;
             info.BrandName = ReadBrandName();
 
             var cores = QueryPhysicalCores();
-            info.PhysicalCores = cores.Count > 0 ? cores.Count : Math.Max(1, info.LogicalProcessors / 2);
+            info.CoreGroups = cores;
+            if (cores.Count > 0) {
+                info.PhysicalCores = cores.Count;
+                info.LogicalProcessors = cores.Sum(c => c.LogicalIds.Count);
+                info.ProcessorGroupCount = cores.Select(c => c.ProcessorGroup).Distinct().Count();
+            } else {
+                info.LogicalProcessors = Environment.ProcessorCount;
+                info.PhysicalCores = Math.Max(1, info.LogicalProcessors / 2);
+                int tpc = Math.Max(1, info.LogicalProcessors / info.PhysicalCores);
+                for (int c = 0; c < info.PhysicalCores; c++) {
+                    var g = new CpuCoreGroup { CoreIndex = c, ProcessorGroup = 0, EfficiencyClass = 0 };
+                    for (int t = 0; t < tpc && c * tpc + t < info.LogicalProcessors; t++) g.LogicalIds.Add(c * tpc + t);
+                    cores.Add(g);
+                }
+            }
 
-            // Detect hybrid architecture (Intel P-core vs E-core via EfficiencyClass)
             var classes = cores.Select(c => c.EfficiencyClass).Distinct().OrderBy(x => x).ToArray();
             info.IsHybrid = classes.Length > 1;
 
-            List<int> isolatedLogical = new List<int>();
+            var isoPairs = new HashSet<Tuple<ushort, int>>();
             if (info.IsHybrid) {
-                byte eClass = classes[0]; // Lowest EfficiencyClass = E-Cores
-                foreach (var c in cores.Where(x => x.EfficiencyClass == eClass)) {
-                    isolatedLogical.AddRange(c.LogicalIds);
+                byte eClass = classes[0]; // Lowest EfficiencyClass = E-cores
+                int eCores = 0;
+                foreach (var c in cores) {
+                    if (c.EfficiencyClass == eClass) {
+                        c.IsIsolated = true;
+                        eCores++;
+                        foreach (int lid in c.LogicalIds) isoPairs.Add(Tuple.Create(c.ProcessorGroup, lid));
+                    }
                 }
-                info.StrategySummary = string.Format("混合大小核架构 · 自动隔离至 {0} 个效能核 (E-Core)", isolatedLogical.Count);
-            } else if (cores.Count > 0) {
-                // Uniform architecture (e.g., AMD Ryzen 7 5800X3D 8C/16T):
-                // Isolate background streaming UI/VTS to the last N physical cores so primary cores & cache stay clean for games.
-                int bgCoreCount = cores.Count >= 12 ? 3 : (cores.Count >= 6 ? 2 : 1);
-                var bgCores = cores.Skip(Math.Max(1, cores.Count - bgCoreCount)).ToList();
-                foreach (var c in bgCores) {
-                    isolatedLogical.AddRange(c.LogicalIds);
-                }
-                info.StrategySummary = string.Format("全大核 {0}C/{1}T · 隔离至末 {2} 物理核，前 {3} 核专供游戏与缓存",
-                    cores.Count, info.LogicalProcessors, bgCores.Count, cores.Count - bgCores.Count);
+                info.StrategySummary = string.Format("混合大小核架构（{0}C/{1}T）· 软隔离后台至 {2} 颗效能核（E-Core），减轻大核争抢",
+                    info.PhysicalCores, info.LogicalProcessors, eCores);
             } else {
-                // Fallback if Win32 topology query failed
-                int n = Math.Min(64, info.LogicalProcessors);
-                int take = n >= 12 ? 4 : (n >= 6 ? 2 : 1);
-                for (int i = n - take; i < n; i++) isolatedLogical.Add(i);
-                info.StrategySummary = string.Format("{0} 线程 · 隔离至末尾 {1} 个逻辑核", n, take);
+                int bgCoreCount = cores.Count >= 12 ? 3 : (cores.Count >= 6 ? 2 : 1);
+                int startIdx = Math.Max(1, cores.Count - bgCoreCount);
+                for (int i = startIdx; i < cores.Count; i++) {
+                    cores[i].IsIsolated = true;
+                    foreach (int lid in cores[i].LogicalIds) isoPairs.Add(Tuple.Create(cores[i].ProcessorGroup, lid));
+                }
+                info.StrategySummary = string.Format("全大核 {0}C/{1}T · 软隔离后台至末 {2} 物理核，减轻前 {3} 核争抢与缓存冲刷",
+                    info.PhysicalCores, info.LogicalProcessors, cores.Count - startIdx, startIdx);
             }
 
-            isolatedLogical = isolatedLogical.Distinct().Where(i => i >= 0 && i < 64).OrderBy(i => i).ToList();
-            info.IsolatedLogicalIds = isolatedLogical.ToArray();
+            info.IsolatedLogicalIds = cores.Where(c => c.IsIsolated)
+                .SelectMany(c => c.LogicalIds.Select(l => c.ProcessorGroup * 64 + l))
+                .Distinct().OrderBy(x => x).ToArray();
 
-            ulong mask = 0;
-            foreach (int id in isolatedLogical) mask |= (1UL << id);
-            info.IsolatedAffinityMask = mask;
-
-            int cap = Math.Min(64, info.LogicalProcessors);
-            info.AllCoresAffinityMask = cap >= 64 ? ulong.MaxValue : ((1UL << cap) - 1UL);
-
-            info.IsolatedCpuSetIds = MapLogicalToCpuSetIds(info.IsolatedLogicalIds);
+            info.IsolatedCpuSetIds = MapPairsToCpuSetIds(isoPairs);
             if (info.IsolatedLogicalIds.Length > 0) {
                 info.IsolatedRangeLabel = string.Format("逻辑核 {0}–{1}（共 {2} 线程）",
                     info.IsolatedLogicalIds.First(), info.IsolatedLogicalIds.Last(), info.IsolatedLogicalIds.Length);
@@ -125,6 +132,9 @@ namespace MateLite.Core {
             return "Unknown CPU";
         }
 
+        /// <summary>
+        /// Preserves real physical-core-to-logical-thread mapping across processor groups (fixes L-03).
+        /// </summary>
         static List<CpuCoreGroup> QueryPhysicalCores() {
             var result = new List<CpuCoreGroup>();
             try {
@@ -142,20 +152,20 @@ namespace MateLite.Core {
                         int size = Marshal.ReadInt32(entry, 4);
                         if (size <= 0) break;
                         if (rel == 0) {
-                            // PROCESSOR_RELATIONSHIP starts at offset 8:
-                            // byte Flags (8), byte EfficiencyClass (9), byte[20] Reserved (10..29), ushort GroupCount (30), GROUP_AFFINITY GroupMask[1] (32)
                             byte eff = Marshal.ReadByte(entry, 9);
                             ushort groupCount = (ushort)Marshal.ReadInt16(entry, 30);
                             if (groupCount >= 1) {
                                 var ga = (GROUP_AFFINITY)Marshal.PtrToStructure(new IntPtr(entry.ToInt64() + 32), typeof(GROUP_AFFINITY));
-                                if (ga.Group == 0) {
-                                    ulong m = ga.Mask.ToUInt64();
-                                    var g = new CpuCoreGroup { CoreIndex = coreIdx++, EfficiencyClass = eff };
-                                    for (int bit = 0; bit < 64; bit++) {
-                                        if ((m & (1UL << bit)) != 0) g.LogicalIds.Add(bit);
-                                    }
-                                    if (g.LogicalIds.Count > 0) result.Add(g);
+                                ulong m = ga.Mask.ToUInt64();
+                                var g = new CpuCoreGroup {
+                                    CoreIndex = coreIdx++,
+                                    ProcessorGroup = ga.Group,
+                                    EfficiencyClass = eff
+                                };
+                                for (int bit = 0; bit < 64; bit++) {
+                                    if ((m & (1UL << bit)) != 0) g.LogicalIds.Add(bit);
                                 }
+                                if (g.LogicalIds.Count > 0) result.Add(g);
                             }
                         }
                         offset += size;
@@ -167,9 +177,8 @@ namespace MateLite.Core {
             return result;
         }
 
-        static uint[] MapLogicalToCpuSetIds(int[] logicalIds) {
+        static uint[] MapPairsToCpuSetIds(HashSet<Tuple<ushort, int>> pairs) {
             var ids = new List<uint>();
-            var wanted = new HashSet<int>(logicalIds);
             try {
                 uint len;
                 GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0);
@@ -182,7 +191,7 @@ namespace MateLite.Core {
                         IntPtr ptr = new IntPtr(buf.ToInt64() + offset);
                         var head = (SYSTEM_CPU_SET_INFORMATION_HEAD)Marshal.PtrToStructure(ptr, typeof(SYSTEM_CPU_SET_INFORMATION_HEAD));
                         if (head.Size == 0) break;
-                        if (head.Type == 0 && head.Group == 0 && wanted.Contains(head.LogicalProcessorIndex)) {
+                        if (head.Type == 0 && pairs.Contains(Tuple.Create(head.Group, (int)head.LogicalProcessorIndex))) {
                             ids.Add(head.Id);
                         }
                         offset += head.Size;

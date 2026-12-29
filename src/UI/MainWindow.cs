@@ -14,10 +14,17 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.1 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
+        public bool IsIsolationEffectivelyActive {
+            get {
+                var st = isolator.LastStatus;
+                return isolator.IsRunning && st != null && st.Active && st.IsolatedProcesses > 0;
+            }
+        }
+        bool syncingWorker;
 
         readonly IsolatorClient isolator = new IsolatorClient();
         readonly TelemetryEngine telemetry = new TelemetryEngine();
@@ -78,6 +85,10 @@ namespace MateLite.UI {
 
             pollTimer.Tick += delegate { PollTick(); };
             Loaded += delegate {
+                if (!testMode) {
+                    int orphaned = CoreIsolator.RecoverOrphanedEntries();
+                    if (orphaned > 0) ShowToast("检测到未还原的残留调度", "有 " + orphaned + " 个上次异常退出的进程未能自动还原，请重启伴侣或以管理员重试。", true);
+                }
                 PollTick();
                 if (!testMode) pollTimer.Start();
             };
@@ -117,7 +128,7 @@ namespace MateLite.UI {
             bt.Children.Add(Theme.Text("伴侣轻跑", 15.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
             verRow.Children.Add(Theme.Mono("MATELITE", 10, Theme.Cyan, true));
-            var vPill = Theme.Pill("0.6 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
+            var vPill = Theme.Pill("0.6.1 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
             vPill.Margin = new Thickness(6, 0, 0, 0);
             vPill.Padding = new Thickness(6, 1, 6, 1);
             verRow.Children.Add(vPill);
@@ -320,18 +331,21 @@ namespace MateLite.UI {
             };
         }
 
-        public void SyncWorkerPolicy() {
-            if (!isolator.IsRunning) return;
-            var st = isolator.Sync(BuildPolicy());
-            UpdateIsolationUi(true, st);
+        public async void SyncWorkerPolicy() {
+            if (!isolator.IsRunning || syncingWorker) return;
+            syncingWorker = true;
+            try {
+                var st = await isolator.SyncAsync(BuildPolicy(), 1200);
+                UpdateIsolationUi(isolator.IsRunning, st);
+            } finally { syncingWorker = false; }
         }
 
-        public void ToggleIsolation() {
+        public async void ToggleIsolation() {
             if (isolator.IsRunning) {
                 bool ok = isolator.Stop();
                 UpdateIsolationUi(false, null);
-                ShowToast(ok ? "核心隔离已停止" : "停止提醒",
-                    ok ? "已还原全部进程的 CPU 核绑定、限速与优先级。" : "部分进程未能确认还原，如异常请重启伴侣。", !ok);
+                ShowToast(ok ? "核心隔离已停止" : "还原未完全确认",
+                    ok ? "已回读验证并还原全部进程的 CPU Sets、Job 限速与优先级。" : "部分进程未能验证还原，请检查残留权限或重启直播伴侣。", !ok);
                 return;
             }
             bool elevate = Config.WorkerAsAdmin;
@@ -344,8 +358,8 @@ namespace MateLite.UI {
             }
             try {
                 isolator.Start(BuildPolicy(), elevate);
-                var st = isolator.Sync(BuildPolicy());
-                UpdateIsolationUi(true, st);
+                var st = await isolator.SyncAsync(BuildPolicy(), 1500);
+                UpdateIsolationUi(isolator.IsRunning, st);
                 ShowToast("核心隔离已开启", "隔离区：" + Topology.IsolatedRangeLabel + " · MediaSDK 推流受保护。", false);
             } catch (Exception ex) {
                 isolator.Stop();
@@ -374,10 +388,7 @@ namespace MateLite.UI {
         }
 
         void PollTick() {
-            if (isolator.IsRunning) {
-                var st = isolator.Sync(BuildPolicy());
-                UpdateIsolationUi(isolator.IsRunning, st);
-            }
+            if (isolator.IsRunning) SyncWorkerPolicy();
             if (!IsVisible || WindowState == WindowState.Minimized) return;
             if (currentPage == 0) {
                 var snap = telemetry.Sample(Config.GameProcess, Config.UseLive2D);

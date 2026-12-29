@@ -64,7 +64,7 @@ namespace MateLite.UI {
 
             // 4 KPI Cards with mini vector sparklines
             var kpiGrid = new UniformGrid { Columns = 4, Margin = new Thickness(0, 0, 0, 14) };
-            string[] titles = { "直播链路 CPU", "直播链路 GPU 3D", "NVENC 编码器", "整机 CPU / GPU" };
+            string[] titles = { "直播链路 CPU", "直播链路 GPU 3D", "NVENC 编码器", "系统 CPU / GPU 活跃率" };
             string[] colors = { Theme.Cyan, Theme.Amber, Theme.Emerald, Theme.Indigo };
             for (int i = 0; i < 4; i++) {
                 var box = new StackPanel();
@@ -247,28 +247,26 @@ namespace MateLite.UI {
             if (snap == null) return;
 
             kpiValues[0].Text = BenchStorage.Fmt(snap.StreamPipelineCpu, "%");
-            kpiSub[0].Text = host.Config.UseLive2D ? "伴侣 + 合成 + VTS + 面捕" : "伴侣界面 + 采集合成";
+            kpiSub[0].Text = snap.StreamApp + (host.Config.UseLive2D ? " + Live2D" : "");
             if (snap.StreamPipelineCpu >= 0) sparks[0].Push(snap.StreamPipelineCpu);
 
             kpiValues[1].Text = BenchStorage.Fmt(snap.StreamPipelineGpu3D, "%");
-            kpiSub[1].Text = snap.UsedVramMB >= 0 ? "已用显存 " + snap.UsedVramMB.ToString("F0") + " MB" : "3D 渲染合成占比";
+            kpiSub[1].Text = snap.UsedVramMB >= 0 ? "已用显存 " + snap.UsedVramMB.ToString("F0") + " MB（主适配器 3D）" : "主适配器 3D 引擎占比";
             if (snap.StreamPipelineGpu3D >= 0) sparks[1].Push(snap.StreamPipelineGpu3D);
 
-            kpiValues[2].Text = BenchStorage.Fmt(snap.TotalGpuEncode, "%");
-            kpiSub[2].Text = "独立 NVENC 硬件引擎";
-            if (snap.TotalGpuEncode >= 0) sparks[2].Push(snap.TotalGpuEncode);
+            kpiValues[2].Text = BenchStorage.Fmt(snap.NvmlGpuEncode, "%");
+            kpiSub[2].Text = "NVML 编码引擎（设备 0）";
+            if (snap.NvmlGpuEncode >= 0) sparks[2].Push(snap.NvmlGpuEncode);
 
             kpiValues[3].Text = string.Format("{0} / {1}",
                 snap.SystemCpu >= 0 ? snap.SystemCpu.ToString("F0") + "%" : "—",
-                snap.TotalGpu3D >= 0 ? snap.TotalGpu3D.ToString("F0") + "%" : "—");
+                snap.NvmlGpuActive >= 0 ? snap.NvmlGpuActive.ToString("F0") + "%" : "—");
             kpiSub[3].Text = snap.FreeRamMB >= 0
                 ? string.Format("可用内存 {0:F1} GB · 工具 {1}", snap.FreeRamMB / 1024.0, BenchStorage.Fmt(snap.ToolCpu, "%"))
                 : "系统总负载";
             if (snap.SystemCpu >= 0) sparks[3].Push(snap.SystemCpu);
 
-            if (snap.StreamPipelineCpu >= 0 || snap.StreamPipelineGpu3D >= 0) {
-                areaChart.Push(snap.StreamPipelineCpu, snap.StreamPipelineGpu3D);
-            }
+            areaChart.Push(snap.TimestampUtc, snap.StreamPipelineCpu, snap.StreamPipelineGpu3D);
 
             breakdownRows.Children.Clear();
             ComponentMetrics topHog = null;
@@ -292,12 +290,12 @@ namespace MateLite.UI {
                 Grid.SetColumn(stPill, 1); g.Children.Add(stPill);
 
                 string cpuColor = c.CpuPercent >= 6 ? Theme.Rose : (c.CpuPercent >= 3 ? Theme.Amber : Theme.Cyan);
-                var cpuBar = Charts.InlineMeter(c.CpuPercent, 15.0, "%", cpuColor);
+                var cpuBar = Charts.InlineMeter(c.CpuPercent, 15.0, "%", cpuColor, c.Running && c.Key != "game" && c.CpuSampleFailed && c.CpuPercent < 0);
                 cpuBar.Margin = new Thickness(0, 0, 14, 0);
                 Grid.SetColumn(cpuBar, 2); g.Children.Add(cpuBar);
 
                 string gpuColor = c.Gpu3DPercent >= 6 ? Theme.Rose : (c.Gpu3DPercent >= 3 ? Theme.Amber : Theme.Indigo);
-                var gpuBar = Charts.InlineMeter(c.Gpu3DPercent, c.Key == "game" ? 100.0 : 15.0, "%", gpuColor);
+                var gpuBar = Charts.InlineMeter(c.Gpu3DPercent, c.Key == "game" ? 100.0 : 15.0, "%", gpuColor, c.Running && c.GpuSampleFailed);
                 gpuBar.Margin = new Thickness(0, 0, 14, 0);
                 Grid.SetColumn(gpuBar, 3); g.Children.Add(gpuBar);
 

@@ -9,9 +9,9 @@ using MateLite.UI;
 
 [assembly: AssemblyTitle("伴侣轻跑 · MateLite")]
 [assembly: AssemblyProduct("MateLite")]
-[assembly: AssemblyVersion("0.6.0.0")]
-[assembly: AssemblyFileVersion("0.6.0.0")]
-[assembly: AssemblyInformationalVersion("0.6.0-preview")]
+[assembly: AssemblyVersion("0.6.1.0")]
+[assembly: AssemblyFileVersion("0.6.1.0")]
+[assembly: AssemblyInformationalVersion("0.6.1-preview")]
 
 namespace MateLite {
     public static class Program {

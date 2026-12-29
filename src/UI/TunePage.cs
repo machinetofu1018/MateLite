@@ -137,15 +137,20 @@ namespace MateLite.UI {
                 "降合成 3D", Theme.CyanSoft, Theme.Cyan,
                 host.Config.LimitVtsWindow720p, v => SavePolicy(c => c.LimitVtsWindow720p = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "单模型遮罩显存 8K/256 → 4K/64 + 关闭闲置录音",
-                "按实测遮罩峰值安全压缩显存占用，并清理未使用的麦克风录音标记。",
+                "单模型遮罩显存 8K/256 → 4K/64（需有效日志峰值 ≤ 64）",
+                "仅当 VTS 日志确有记录且峰值 ≤ 64 时才安全压缩；缺失日志时自动跳过，绝不盲改。",
                 "省显存", Theme.WellBg, Theme.InkSoft,
                 host.Config.CompressVtsMask64, v => SavePolicy(c => c.CompressVtsMask64 = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "开启 Spout2 零 Hook 透明直通（实验）",
-                "伴侣底层已内置 SpoutPlugin.dll，开启后可彻底绕开 MSGameCapture 与 RTSS 透明冲突。",
+                "关闭闲置麦克风录音标记（Config_RecordMicrophone）",
+                "仅在未开启麦克风口型（Config_UseMicrophone=false）时关闭闲置录音标记。",
+                "独立项", Theme.WellBg, Theme.Muted,
+                host.Config.DisableUnusedVtsMicRecord, v => SavePolicy(c => c.DisableUnusedVtsMicRecord = v), out dummy));
+            c3.Children.Add(Theme.SettingRow(
+                "由轻跑托管并开启 Spout2 透明直通（关闭此项则保留原设置不动）",
+                "伴侣底层已内置 SpoutPlugin.dll；仅在开启本开关时写入 Config_Spout_On=true，绝不擅自关闭已有 Spout。",
                 "零冲突透明", Theme.IndigoSoft, Theme.Indigo,
-                host.Config.EnableVtsSpout, v => SavePolicy(c => c.EnableVtsSpout = v), out dummy));
+                host.Config.ManageVtsSpout && host.Config.EnableVtsSpout, v => SavePolicy(c => { c.ManageVtsSpout = v; c.EnableVtsSpout = v; }), out dummy));
 
             var resRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
             var b3 = new StackPanel { Orientation = Orientation.Horizontal };
@@ -220,18 +225,19 @@ namespace MateLite.UI {
                     : "未检测到抖音直播伴侣配置目录（%APPDATA%\\webcast_mate）。";
 
                 var v = VtsOptimizer.Inspect();
+                string maskPeak = v.ObservedMaxMasks < 0 ? "未知（无日志，跳过自动压缩）" : v.ObservedMaxMasks.ToString();
                 vtsAuditText.Text = v.Installed
-                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} FPS ({3})\n渲染窗口：{4}×{5} · 遮罩：{6}/{7} (日志峰值 {8}) · Spout2：{9}",
+                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} FPS ({3})\n渲染窗口：{4}×{5} · 遮罩：{6}/{7} (日志峰值：{8}) · Spout2：{9}",
                         v.SetGpuPriority ? "开（正与游戏抢卡）" : "关",
                         v.WebcamRes, v.WebcamFps, v.TrackingQuality,
-                        v.WindowResX, v.WindowResY, v.MaskRes, v.MaskCount, v.ObservedMaxMasks,
+                        v.WindowResX, v.WindowResY, v.MaskRes, v.MaskCount, maskPeak,
                         v.SpoutOn ? "开" : "关")
                     : "未检测到 VTube Studio（普通游戏直播无需关注）。";
 
                 var s = SystemTuner.Inspect();
                 sysAuditText.Text = string.Format("Windows 游戏模式：{0} · HAGS：{1} · GameDVR：{2}\n电源计划：{3} · 伴侣 SpoutPlugin：{4}\n{5}",
-                    s.GameModeOn ? "已开启" : "已关闭（建议开启）",
-                    s.HagsState, s.GameDvrOff ? "已关闭" : "已开启",
+                    !s.GameModeKnown ? "查询失败" : (s.GameModeOn ? "已开启" : "已关闭（建议开启）"),
+                    s.HagsState, s.GameDvrState,
                     s.PowerPlan, s.MateSpoutAvailable ? "已内置" : "未检测到", s.ObsBaseline);
                 gameModeBtn.Content = s.GameModeOn ? "Windows 游戏模式已开启（点击关闭）" : "一键开启 Windows 游戏模式";
                 gameModeBtn.Background = Theme.Brush(s.GameModeOn ? Theme.WellBg : Theme.EmeraldSoft);
@@ -240,27 +246,24 @@ namespace MateLite.UI {
         }
 
         void ApplyMateOnly() { string msg = MateOptimizer.Apply(host.Config); RefreshAudits(); host.ShowToast("伴侣配置已更新", msg, false); }
-        void RestoreMateOnly() { string msg = MateOptimizer.RestoreAll(); RefreshAudits(); host.ShowToast("伴侣配置已还原", msg, false); }
+        void RestoreMateOnly() { string msg = MateOptimizer.RestoreLatest(); RefreshAudits(); host.ShowToast("伴侣配置已还原", msg, false); }
         void ApplyVtsOnly() { string msg = VtsOptimizer.Apply(host.Config); RefreshAudits(); host.ShowToast("VTS 配置已更新", msg, false); }
-        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreAll(); RefreshAudits(); host.ShowToast("VTS 配置已还原", msg, false); }
+        void RestoreVtsOnly() { string msg = VtsOptimizer.RestoreLatest(); RefreshAudits(); host.ShowToast("VTS 配置已还原", msg, false); }
         void ToggleGameMode() {
             bool cur = SystemTuner.ReadGameMode();
-            SystemTuner.SetGameMode(!cur);
+            SystemTuner.SetGameMode(!cur, true);
             RefreshAudits();
-            host.ShowToast("系统设置已更新", !cur ? "已开启 Windows 游戏模式。" : "已关闭 Windows 游戏模式。", false);
+            host.ShowToast("系统设置已更新", !cur ? "已开启 Windows 游戏模式（已记录原注册表状态）。" : "已关闭 Windows 游戏模式。", false);
         }
         void ApplyEverything() {
-            if (!SystemTuner.ReadGameMode()) SystemTuner.SetGameMode(true);
-            string mMsg = MateOptimizer.Apply(host.Config);
-            string vMsg = host.Config.UseLive2D && VtsOptimizer.Inspect().Installed ? " | " + VtsOptimizer.Apply(host.Config) : "";
+            string msg = BatchOptimizer.ApplyAll(host.Config);
             RefreshAudits();
-            host.ShowToast("全部推荐优化已应用", mMsg + vMsg, false);
+            host.ShowToast("全部推荐优化已原子提交", msg, false);
         }
         void RestoreEverything() {
-            string mMsg = MateOptimizer.RestoreAll();
-            string vMsg = VtsOptimizer.Inspect().Installed ? " | " + VtsOptimizer.RestoreAll() : "";
+            string msg = BatchOptimizer.RestoreAll();
             RefreshAudits();
-            host.ShowToast("已执行全部还原", mMsg + vMsg, false);
+            host.ShowToast("已执行全部原子还原", msg, false);
         }
     }
 }
