@@ -375,17 +375,15 @@ namespace MateLite.Core {
                 }
                 var prev = list.FirstOrDefault(r => r.Pid == rec.Pid && r.CreationTimeTicks == rec.CreationTimeTicks);
                 if (prev != null) {
-                    // H-R02: Never overwrite already-preserved original baselines!
+                    // 高-05 & 中-01: Preserve first-seen ORIGINAL baselines ONLY; respect caller's verified current dirty flags!
                     if (prev.OriginalCpuSetsKnown) {
                         rec.OriginalCpuSetsKnown = true;
                         rec.OriginalCpuSetIds = prev.OriginalCpuSetIds;
                     }
-                    if (prev.PriorityDirty) {
-                        rec.PriorityDirty = true;
+                    if (prev.PriorityDirty && rec.PriorityDirty) {
                         rec.OriginalPriorityClass = prev.OriginalPriorityClass;
                     }
-                    if (prev.EcoDirty) {
-                        rec.EcoDirty = true;
+                    if (prev.EcoDirty && rec.EcoDirty) {
                         rec.OriginalPowerMask = prev.OriginalPowerMask;
                         rec.OriginalPowerState = prev.OriginalPowerState;
                     }
@@ -746,7 +744,13 @@ namespace MateLite.Core {
                         }
                     }
 
-                    // Reconcile existing tracked processes + retry unverified CPU Sets (M-R06)
+                    // 中-03: Periodically re-verify live Job state & tracked CPU Sets every scan cycle
+                    bool doReverify = fgWatch.ElapsedMilliseconds >= nextScanMs;
+                    if (doReverify && !rendererJob.IsInvalid && jobState == JobRateState.Enabled) {
+                        jobState = QueryJobRateState(rendererJob);
+                    }
+
+                    // Reconcile existing tracked processes + retry unverified CPU Sets (M-R06 & 中-03)
                     foreach (var kv in tracked.ToArray()) {
                         var tp = kv.Value;
                         if (tp.Handle == null || tp.Handle.IsInvalid || HasProcessExited(tp.Handle)) {
@@ -755,6 +759,12 @@ namespace MateLite.Core {
                             tp.Dispose();
                             tracked.Remove(kv.Key);
                             continue;
+                        }
+                        if (doReverify && tp.CpuSetVerified) {
+                            uint[] liveSets;
+                            if (!TryGetProcessCpuSets(tp.Handle, out liveSets) || !CpuSetsEqual(liveSets, tp.AppliedCpuSetIds)) {
+                                tp.CpuSetVerified = false;
+                            }
                         }
                         bool roleWanted = tp.Role == "live2d" ? pol.IsolateLive2D : pol.IsolateMateUi;
                         if (!roleWanted) {
@@ -959,9 +969,12 @@ namespace MateLite.Core {
         }
 
         static void ApplyCpuSetsVerified(TrackedProcess tp, uint[] targetSets, ref int errors, ref int lastErr) {
+            // 高-05: Preserve prior unresolved dirty flag & applied sets so a failed re-apply NEVER erases prior recovery responsibility!
+            bool hadPriorDirty = tp.CpuSetDirty;
+            uint[] priorApplied = tp.AppliedCpuSetIds;
             tp.CpuSetDirty = true;
             tp.AppliedCpuSetIds = targetSets;
-            try { UpsertLedgerStrict(tp.ToLedger()); } catch { tp.CpuSetDirty = false; errors++; return; }
+            try { UpsertLedgerStrict(tp.ToLedger()); } catch { tp.CpuSetDirty = hadPriorDirty; tp.AppliedCpuSetIds = priorApplied; errors++; return; }
 
             if (SetProcessDefaultCpuSets(tp.Handle, targetSets, (uint)targetSets.Length)) {
                 uint[] verify;
@@ -969,11 +982,11 @@ namespace MateLite.Core {
                     tp.CpuSetVerified = true;
                 } else {
                     errors++;
-                    RestoreTrackedVerified(tp, true, false, false);
+                    if (!hadPriorDirty) RestoreTrackedVerified(tp, true, false, false);
                 }
             } else {
-                tp.CpuSetDirty = false;
-                tp.AppliedCpuSetIds = new uint[0];
+                tp.CpuSetDirty = hadPriorDirty;
+                tp.AppliedCpuSetIds = hadPriorDirty ? priorApplied : new uint[0];
                 try { if (tp.HasAnyDirty) UpsertLedgerStrict(tp.ToLedger()); else TryRemoveFromLedger(tp.Pid, tp.CreationTicks); } catch { }
                 errors++;
                 lastErr = Marshal.GetLastWin32Error();
@@ -1118,7 +1131,10 @@ namespace MateLite.Core {
         public async Task StartAsync(IsolationPolicy initialPolicy, bool runAsAdmin) {
             await gate.WaitAsync().ConfigureAwait(false);
             try {
-                StopInternal();
+                // 高-06: Refuse launching a second Worker if previous Worker is still alive or exit unconfirmed!
+                if (!StopInternal() && worker != null) {
+                    throw new InvalidOperationException("上一个隔离后台进程尚未确认退出，禁止并发启动第二个隔离进程。");
+                }
                 string pipeName = "MateLiteIso_" + Guid.NewGuid().ToString("N");
                 serverPipe = new NamedPipeServerStream(
                     pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Message,
@@ -1216,10 +1232,15 @@ namespace MateLite.Core {
                         try { if (worker.ExitCode != 0) verifiedClean = false; }
                         catch { verifiedClean = false; }
                     }
-                } catch { verifiedClean = false; }
-                finally {
-                    worker.Dispose();
-                    worker = null;
+                } catch {
+                    // 高-06: Treat unknown exit state as potentially still alive; DO NOT drop worker reference!
+                    workerStillAlive = true;
+                    verifiedClean = false;
+                } finally {
+                    if (!workerStillAlive && worker != null) {
+                        worker.Dispose();
+                        worker = null;
+                    }
                 }
             } else {
                 DisposePipe();

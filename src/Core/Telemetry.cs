@@ -289,15 +289,18 @@ namespace MateLite.Core {
                                 !string.Equals(item.Item3, primaryAdapterLuid, StringComparison.OrdinalIgnoreCase))
                                 continue;
                             long prev;
+                            var cm = byKey[item.Item2];
                             if (dt > 0 && lastGpuTicks.TryGetValue(item.Item1, out prev) && item.Item5 >= prev) {
                                 double load = (item.Item5 - prev) / 100000.0 / dt;
-                                var cm = byKey[item.Item2];
                                 if (item.Item4 == "3d") {
                                     cm.HasValid3DReading = true;
                                     cm.Gpu3DPercent = cm.Gpu3DPercent < 0 ? load : cm.Gpu3DPercent + load;
                                 } else {
                                     cm.GpuEncodePercent = cm.GpuEncodePercent < 0 ? load : cm.GpuEncodePercent + load;
                                 }
+                            } else if (dt > 0 && item.Item4 == "3d") {
+                                // 高-08: Any 3D engine instance missing prior baseline or resetting invalidates component 3D completeness!
+                                cm.GpuSampleFailed = true;
                             }
                         }
                     }
@@ -383,6 +386,8 @@ namespace MateLite.Core {
         long entry = -1;
         int cursor = -1;
         uint lastFrameStamp;
+        readonly Stopwatch pollClock = Stopwatch.StartNew();
+        double lastPollSec = -1;
         readonly int[] ring = new int[1024];
         const int BufferOffset = 924;
         const int PositionOffset = BufferOffset + 4096;
@@ -439,14 +444,17 @@ namespace MateLite.Core {
 
                 uint curEndStamp = view.ReadUInt32(entry + 272);
                 int pos = view.ReadInt32(entry + PositionOffset) & 1023;
+                double nowSec = pollClock.Elapsed.TotalSeconds;
                 if (cursor < 0) {
                     cursor = pos;
                     lastFrameStamp = curEndStamp;
+                    lastPollSec = nowSec;
                     return;
                 }
+                double pollElapsedMs = lastPollSec >= 0 ? (nowSec - lastPollSec) * 1000.0 : 0;
+                lastPollSec = nowSec;
 
                 int n = (pos - cursor) & 1023;
-                // 中-14: Detect full-ring wrap when cursor landed on same index while timestamp advanced significantly
                 if (n == 0) {
                     if (lastFrameStamp != 0 && curEndStamp != lastFrameStamp && unchecked(curEndStamp - lastFrameStamp) > 2500) {
                         Resets++;
@@ -473,6 +481,14 @@ namespace MateLite.Core {
                     return;
                 }
                 cursor = pos;
+
+                // 高-10: Cross-check sum of frame durations against wall-clock pollElapsedMs to detect ring wrap/stale frames
+                double sumMs = 0;
+                for (int i = 0; i < n; i++) if (ring[i] > 0 && ring[i] <= 60000000) sumMs += ring[i] / 1000.0;
+                if (pollElapsedMs > 50 && sumMs > pollElapsedMs + 1200.0) {
+                    Resets++;
+                    return;
+                }
 
                 if (sliceFrames == null) return;
                 for (int i = 0; i < n; i++) {
@@ -502,7 +518,7 @@ namespace MateLite.Core {
             File.WriteAllText(Path.Combine(dir, "summary.json"), js.Serialize(summary), new UTF8Encoding(false));
 
             var sb = new StringBuilder();
-            sb.AppendLine("伴侣轻跑 MateLite 0.6.3 预览版  ·  60 秒验证报告");
+            sb.AppendLine("伴侣轻跑 MateLite 0.6.4 预览版  ·  60 秒验证报告");
             sb.AppendLine("==============================================");
             sb.AppendLine("编号：" + summary.Id + "  |  模式：" + summary.Mode + "  |  直播程序：" + summary.StreamApp + (summary.HadMixedApps ? "（含混跑）" : (summary.HadStreamAppSwitch ? "（期间有程序切换/退出）" : "")) + "  |  备注：" + (string.IsNullOrEmpty(summary.Label) ? "无" : summary.Label));
             sb.AppendLine(string.Format("时间：{0}  |  有效时长：{1:F1} 秒{2}  |  CPU 覆盖率：{3:F0}%  |  GPU 3D 覆盖率：{4:F0}%",

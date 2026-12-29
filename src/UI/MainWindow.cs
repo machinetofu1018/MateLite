@@ -14,7 +14,7 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.3 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.4 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
@@ -135,7 +135,7 @@ namespace MateLite.UI {
             bt.Children.Add(Theme.Text("伴侣轻跑", 15.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
             verRow.Children.Add(Theme.Mono("MATELITE", 10, Theme.Cyan, true));
-            var vPill = Theme.Pill("0.6.3 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
+            var vPill = Theme.Pill("0.6.4 预览", Theme.CyanSoft, Theme.Cyan, 9.5);
             vPill.Margin = new Thickness(6, 0, 0, 0);
             vPill.Padding = new Thickness(6, 1, 6, 1);
             verRow.Children.Add(vPill);
@@ -402,7 +402,7 @@ namespace MateLite.UI {
         }
 
         public void SafeLaunch() {
-            string msg = MateOptimizer.SafeLaunchSequence(Config.UseLive2D);
+            string msg = MateOptimizer.SafeLaunchSequence(Config.UseLive2D, Config.LimitVtsWindow720p);
             ShowToast("安全启动编排完成", msg, false);
         }
 

@@ -354,16 +354,19 @@ namespace MateLite.Core {
             return n == 0 ? "没有可还原的伴侣操作快照。" : string.Format("已还原最近一次优化前的 {0} 个伴侣配置文件。", n);
         }
 
-        public static string SafeLaunchSequence(bool useLive2D) {
+        public static string SafeLaunchSequence(bool useLive2D, bool forceVtsWindow720p = true) {
             var notes = new List<string>();
             if (useLive2D && !AppPaths.IsProcessRunning("VTube Studio")) {
                 string vtsExe = AppPaths.FindVtsExe();
                 if (!string.IsNullOrEmpty(vtsExe)) {
-                    Process.Start(new ProcessStartInfo(vtsExe, "-nosteam") {
+                    string vtsArgs = forceVtsWindow720p
+                        ? "-nosteam -screen-fullscreen 0 -screen-width 1280 -screen-height 720"
+                        : "-nosteam";
+                    Process.Start(new ProcessStartInfo(vtsExe, vtsArgs) {
                         WorkingDirectory = Path.GetDirectoryName(vtsExe),
                         UseShellExecute = true
                     });
-                    notes.Add("已先启动 VTube Studio");
+                    notes.Add(forceVtsWindow720p ? "已按窗口化 720p 启动 VTube Studio" : "已先启动 VTube Studio");
                     System.Threading.Thread.Sleep(2500);
                 }
             }

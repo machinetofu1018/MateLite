@@ -21,7 +21,7 @@ namespace MateLite.Tests {
             Directory.CreateDirectory(outputDir);
 
             var log = new StringBuilder();
-            log.AppendLine("=== MateLite 0.6.3 Audit-Grade SelfTest ===");
+            log.AppendLine("=== MateLite 0.6.4 Audit-Grade SelfTest ===");
             log.AppendLine("TestRoot: " + testRoot + " | OutDir: " + outputDir);
 
             // 1. CPU Topology, non-contiguous formatting & numeric version compare
@@ -128,7 +128,17 @@ namespace MateLite.Tests {
             Assert(File.ReadAllBytes(Path.Combine(tmpVts, @"Config\vts_config.json")).SequenceEqual(origVts), "VTS byte-exact restore");
             log.AppendLine("[OK] VtsOptimizer M-R13 whitelist, M-R14 portrait webcam guard & byte-exact restore OK");
 
-            // 6. H-R10: Streaming app switch & low presence suppress [改善] verdict
+            // 6. 高-07: Strict GameModeBackup validation MUST reject empty {} and missing version/fields!
+            bool emptyGmRejected = false;
+            try { SystemTuner.ParseAndValidateGameModeBackup("{}"); }
+            catch (InvalidDataException) { emptyGmRejected = true; }
+            Assert(emptyGmRejected, "高-07: empty {} GameModeBackup must be rejected");
+            bool badVerRejected = false;
+            try { SystemTuner.ParseAndValidateGameModeBackup("{\"SchemaVersion\":99,\"AutoExisted\":true,\"AutoValue\":1,\"AutoKind\":4,\"AllowExisted\":true,\"AllowValue\":1,\"AllowKind\":4}"); }
+            catch (InvalidDataException) { badVerRejected = true; }
+            Assert(badVerRejected, "高-07: unknown SchemaVersion must be rejected");
+
+            // H-R10: Streaming app switch & low presence suppress [改善] verdict
             var r1 = new BenchSummary { Id = "A", Mode = "直播链路 60 秒", Game = "无游戏", Live2DEnabled = true, StreamApp = "伴侣", StreamAppPresentRatio = 1.0, DurationSeconds = 60, CpuCoverage = 1, GpuCoverage = 1, StreamCpuTotal = 16, Stream3DTotal = 15 };
             var r2 = new BenchSummary { Id = "B", Mode = "直播链路 60 秒", Game = "无游戏", Live2DEnabled = true, StreamApp = "伴侣", HadStreamAppSwitch = true, StreamAppPresentRatio = 0.5, DurationSeconds = 60, CpuCoverage = 1, GpuCoverage = 1, StreamCpuTotal = 8, Stream3DTotal = 5 };
             string cmpSwitch = BenchStorage.CompareText(r1, r2);

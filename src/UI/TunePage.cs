@@ -132,9 +132,9 @@ namespace MateLite.UI {
                 "追踪档位", Theme.WellBg, Theme.InkSoft,
                 host.Config.LowerVtsTrackingQuality, v => SavePolicy(c => c.LowerVtsTrackingQuality = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
-                "窗口分辨率等比缩至 1280×720 边界内",
-                "保持原宽高比缩小超大窗口（不放大竖屏/小窗口），减少高分辨率透明纹理缩放开销。",
-                "窗口缩放", Theme.CyanSoft, Theme.Cyan,
+                "强制 VTS 窗口化 1280×720（同步托管 Unity 全屏注册表）",
+                "同时调整 vts_config.json 与 Unity 注册表（退出全屏改窗口化 1280×720），避免每次打开自动 2K 全屏渲染。",
+                "消除 2K 全屏", Theme.CyanSoft, Theme.Cyan,
                 host.Config.LimitVtsWindow720p, v => SavePolicy(c => c.LimitVtsWindow720p = v), out dummy));
             c3.Children.Add(Theme.SettingRow(
                 "单模型遮罩显存 8K/256 → 4K/64（需有效日志峰值 ≤ 64）",
@@ -230,12 +230,14 @@ namespace MateLite.UI {
                     : "未检测到抖音直播伴侣配置目录（%APPDATA%\\webcast_mate）。";
 
                 var v = VtsOptimizer.Inspect();
+                var unityWin = SystemTuner.InspectVtsUnityWindow();
                 string maskPeak = v.ObservedMaxMasks < 0 ? "未知（无日志，跳过自动压缩）" : v.ObservedMaxMasks.ToString();
                 string vWarn = string.IsNullOrEmpty(v.AuditWarning) ? "" : "\n⚠ " + v.AuditWarning;
                 vtsAuditText.Text = v.Installed
-                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} ({3})\n渲染窗口：{4} · 遮罩：{5} (日志峰值：{6}) · Spout2：{7}{8}",
+                    ? string.Format("GPU 优先权：{0} · 面捕输入：{1} @ {2} ({3})\nUnity 实际窗口：{4} · 配置窗口：{5} · 遮罩：{6} (日志峰值：{7}) · Spout2：{8}{9}",
                         !v.SetGpuPriority.HasValue ? "未知" : (v.SetGpuPriority.Value ? "开" : "关"),
                         v.WebcamRes, v.WebcamFps, v.TrackingQuality,
+                        unityWin.Summary,
                         v.WindowResX > 0 && v.WindowResY > 0 ? (v.WindowResX + "×" + v.WindowResY) : "未知",
                         v.MaskRes > 0 && v.MaskCount > 0 ? (v.MaskRes + "/" + v.MaskCount) : "未知",
                         maskPeak,

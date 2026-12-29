@@ -240,8 +240,20 @@ namespace MateLite.Core {
             string sa = customStreamingAssets ?? AppPaths.FindVtsStreamingAssets();
             List<string> changes;
             var planned = PlanWrites(cfg, sa, out changes);
-            if (planned.Count == 0) return "VTube Studio 已处于目标状态（或缺少日志未改遮罩），无需重复写入。";
-            BackupStore.CommitBatch(Scope, sa, planned);
+
+            bool isRealVts = string.IsNullOrEmpty(customStreamingAssets);
+            bool regChanged = false;
+            if (isRealVts && cfg.LimitVtsWindow720p) {
+                VtsWindowBackup origWin;
+                if (SystemTuner.ApplyVtsUnityWindow720p(true, out origWin)) {
+                    regChanged = true;
+                    changes.Add("Unity 窗口模式→窗口化 1280×720");
+                }
+            }
+
+            if (planned.Count == 0 && !regChanged)
+                return "VTube Studio 已处于目标状态（或缺少日志未改遮罩），无需重复写入。";
+            if (planned.Count > 0) BackupStore.CommitBatch(Scope, sa, planned);
             return "已应用 VTS 配置：" + string.Join(" · ", changes);
         }
 
@@ -251,7 +263,12 @@ namespace MateLite.Core {
             string sa = customStreamingAssets ?? AppPaths.FindVtsStreamingAssets();
             if (string.IsNullOrEmpty(sa)) throw new Exception("未检测到 VTube Studio 安装目录。");
             int n = BackupStore.RestoreLatestSnapshot(Scope, sa);
-            return n > 0 ? "已还原最近一次优化前的 vts_config.json。" : "没有可还原的 VTS 操作快照。";
+            bool regRestored = string.IsNullOrEmpty(customStreamingAssets) && SystemTuner.RestoreVtsUnityWindowBackup();
+            if (n == 0 && !regRestored) return "没有可还原的 VTS 独立操作快照。";
+            var parts = new List<string>();
+            if (n > 0) parts.Add("vts_config.json");
+            if (regRestored) parts.Add("Unity 窗口注册表");
+            return "已还原 VTS 配置：" + string.Join(" · ", parts);
         }
 
         public static int ReadMaxUsedMasks(string sa) {
@@ -301,29 +318,43 @@ namespace MateLite.Core {
 
             bool gmKnown;
             bool needGameMode = SystemTuner.ReadGameMode(out gmKnown) == false && gmKnown;
-            if (mateWrites.Count == 0 && vtsWrites.Count == 0 && !needGameMode)
+            bool needVtsWindow = wantVts && cfg.LimitVtsWindow720p &&
+                SystemTuner.InspectVtsUnityWindow().Found &&
+                (SystemTuner.InspectVtsUnityWindow().FullscreenMode != 3 || SystemTuner.InspectVtsUnityWindow().Width > 1280 || SystemTuner.InspectVtsUnityWindow().Height > 720);
+
+            if (mateWrites.Count == 0 && vtsWrites.Count == 0 && !needGameMode && !needVtsWindow)
                 return "所有配置均已处于目标状态，无需写入。";
 
-            // H-R08: Pre-write UnifiedBatchManifest with GameModeOriginal BEFORE touching any file or registry key!
+            // 高-01: Pre-allocate ALL sub-transaction IDs BEFORE touching ANY file or registry key!
+            string preMateTx = mateWrites.Count > 0 ? BackupStore.AllocateTxId(MateOptimizer.Scope) : "";
+            string preVtsTx = vtsWrites.Count > 0 ? BackupStore.AllocateTxId(VtsOptimizer.Scope) : "";
             var batch = new UnifiedBatchManifest {
                 MateSourceRoot = Path.GetFullPath(curMateRoot),
+                MateTxId = preMateTx,
                 VtsSourceRoot = string.IsNullOrEmpty(curVtsSa) ? "" : Path.GetFullPath(curVtsSa),
-                GameModeOriginal = needGameMode ? SystemTuner.CaptureGameModeState() : null
+                VtsTxId = preVtsTx,
+                GameModeOriginal = needGameMode ? SystemTuner.CaptureGameModeState() : null,
+                VtsWindowOriginal = needVtsWindow ? SystemTuner.CaptureVtsUnityWindowState() : null
             };
             string batchFile = BackupStore.CreatePreparingUnifiedBatch(batch);
 
             try {
                 if (mateWrites.Count > 0) {
-                    batch.MateTxId = BackupStore.CommitBatch(MateOptimizer.Scope, curMateRoot, mateWrites, batch.BatchId);
-                    BackupStore.UpdateUnifiedBatch(batchFile, batch);
+                    BackupStore.CommitBatch(MateOptimizer.Scope, curMateRoot, mateWrites, batch.BatchId, preMateTx);
                 }
                 if (vtsWrites.Count > 0) {
-                    batch.VtsTxId = BackupStore.CommitBatch(VtsOptimizer.Scope, curVtsSa, vtsWrites, batch.BatchId);
+                    BackupStore.CommitBatch(VtsOptimizer.Scope, curVtsSa, vtsWrites, batch.BatchId, preVtsTx);
+                }
+                if (needVtsWindow) {
+                    batch.VtsWindowChanged = true;
                     BackupStore.UpdateUnifiedBatch(batchFile, batch);
+                    VtsWindowBackup unused;
+                    SystemTuner.ApplyVtsUnityWindow720p(false, out unused);
+                    vtsNotes.Add("Unity 窗口化 1280×720");
                 }
                 if (needGameMode) {
                     batch.GameModeChanged = true;
-                    BackupStore.UpdateUnifiedBatch(batchFile, batch); // persist BEFORE registry mutation!
+                    BackupStore.UpdateUnifiedBatch(batchFile, batch);
                     SystemTuner.SetGameMode(true, false);
                 }
                 batch.State = "committed";
@@ -334,12 +365,18 @@ namespace MateLite.Core {
                     try { SystemTuner.ApplyGameModeStateVerified(batch.GameModeOriginal); batch.GameModeRestored = true; }
                     catch (Exception rex) { rbErrors.Add("游戏模式回滚失败(" + rex.Message + ")"); }
                 }
+                if (batch.VtsWindowChanged && batch.VtsWindowOriginal != null) {
+                    try { SystemTuner.RestoreVtsUnityWindowState(batch.VtsWindowOriginal); batch.VtsWindowRestored = true; }
+                    catch (Exception rex) { rbErrors.Add("VTS 窗口注册表回滚失败(" + rex.Message + ")"); }
+                }
                 if (!string.IsNullOrEmpty(batch.VtsTxId)) {
                     try { BackupStore.RestoreByTxId(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId); batch.VtsRestored = true; }
+                    catch (FileNotFoundException) { batch.VtsRestored = true; }
                     catch (Exception rex) { rbErrors.Add("VTS 回滚失败(" + rex.Message + ")"); }
                 }
                 if (!string.IsNullOrEmpty(batch.MateTxId)) {
                     try { BackupStore.RestoreByTxId(MateOptimizer.Scope, curMateRoot, batch.MateTxId); batch.MateRestored = true; }
+                    catch (FileNotFoundException) { batch.MateRestored = true; }
                     catch (Exception rex) { rbErrors.Add("伴侣回滚失败(" + rex.Message + ")"); }
                 }
                 batch.State = rbErrors.Count == 0 ? "restored" : "restoring";
@@ -357,10 +394,6 @@ namespace MateLite.Core {
             return string.Join(" | ", summary);
         }
 
-        /// <summary>
-        /// Idempotent unified batch restoration (fixes H-R07 & H-R09):
-        /// Verifies independently discovered roots and skips already-restored subtasks on retry!
-        /// </summary>
         public static string RestoreAll() {
             string curMateRoot = AppPaths.MateAppData;
             string curVtsSa = AppPaths.FindVtsStreamingAssets();
@@ -368,13 +401,22 @@ namespace MateLite.Core {
             string batchFile;
             var batch = BackupStore.LoadLatestActionableUnifiedBatch(out batchFile);
             if (batch != null) {
+                // 高-04: Refuse clobbering newer standalone optimizations applied AFTER this unified batch!
+                if (!string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored &&
+                    BackupStore.HasNewerStandaloneSnapshotThan(MateOptimizer.Scope, curMateRoot, BackupStore.GetSnapshotSequence(MateOptimizer.Scope, batch.MateTxId)))
+                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过伴侣优化，请先在 02 卡片还原最新独立快照。");
+                if (!string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored && !string.IsNullOrEmpty(curVtsSa) &&
+                    BackupStore.HasNewerStandaloneSnapshotThan(VtsOptimizer.Scope, curVtsSa, BackupStore.GetSnapshotSequence(VtsOptimizer.Scope, batch.VtsTxId)))
+                    throw new InvalidOperationException("检测到在批次 " + batch.BatchId + " 之后单独应用过 VTS 优化，请先在 03 卡片还原最新独立快照。");
+
                 bool needMate = !string.IsNullOrEmpty(batch.MateTxId) && !batch.MateRestored;
                 bool needVts = !string.IsNullOrEmpty(batch.VtsTxId) && !batch.VtsRestored;
+                bool needVtsWin = batch.VtsWindowChanged && !batch.VtsWindowRestored && batch.VtsWindowOriginal != null;
                 bool needGm = batch.GameModeChanged && !batch.GameModeRestored && batch.GameModeOriginal != null;
 
                 if (needMate && MateOptimizer.IsMateRunning())
                     throw new Exception("请先完全退出「抖音直播伴侣」，再还原批次 " + batch.BatchId + "。");
-                if (needVts && VtsOptimizer.IsVtsRunning())
+                if ((needVts || needVtsWin) && VtsOptimizer.IsVtsRunning())
                     throw new Exception("请先完全退出「VTube Studio」，再还原批次 " + batch.BatchId + "。");
 
                 batch.State = "restoring";
@@ -385,11 +427,13 @@ namespace MateLite.Core {
 
                 if (needMate) {
                     try {
-                        // H-R09: Pass independently discovered curMateRoot, NOT batch.MateSourceRoot blindly!
                         int n = BackupStore.RestoreByTxId(MateOptimizer.Scope, curMateRoot, batch.MateTxId);
                         batch.MateRestored = true;
-                        BackupStore.UpdateUnifiedBatch(batchFile, batch); // H-R07: persist subtask completion immediately!
-                        done.Add("伴侣 " + n + " 个文件");
+                        BackupStore.UpdateUnifiedBatch(batchFile, batch);
+                        if (n > 0) done.Add("伴侣 " + n + " 个文件");
+                    } catch (FileNotFoundException) {
+                        if (batch.State == "preparing") { batch.MateRestored = true; BackupStore.UpdateUnifiedBatch(batchFile, batch); }
+                        else errors.Add("伴侣：未找到事务 " + batch.MateTxId);
                     } catch (Exception ex) { errors.Add("伴侣：" + ex.Message); }
                 }
                 if (needVts) {
@@ -398,8 +442,16 @@ namespace MateLite.Core {
                         int n = BackupStore.RestoreByTxId(VtsOptimizer.Scope, curVtsSa, batch.VtsTxId);
                         batch.VtsRestored = true;
                         BackupStore.UpdateUnifiedBatch(batchFile, batch);
-                        done.Add("VTS " + n + " 个文件");
+                        if (n > 0) done.Add("VTS " + n + " 个文件");
                     } catch (Exception ex) { errors.Add("VTS：" + ex.Message); }
+                }
+                if (needVtsWin) {
+                    try {
+                        SystemTuner.RestoreVtsUnityWindowState(batch.VtsWindowOriginal);
+                        batch.VtsWindowRestored = true;
+                        BackupStore.UpdateUnifiedBatch(batchFile, batch);
+                        done.Add("VTS Unity 窗口注册表");
+                    } catch (Exception ex) { errors.Add("VTS 窗口注册表：" + ex.Message); }
                 }
                 if (needGm) {
                     try {
@@ -419,7 +471,6 @@ namespace MateLite.Core {
                 return "已按批次 " + batch.BatchId + " 完整还原：" + (done.Count == 0 ? "全部子项此前均已完成" : string.Join(" · ", done));
             }
 
-            // Fallback: standalone snapshots
             bool hasMate = BackupStore.HasCommittedSnapshot(MateOptimizer.Scope, curMateRoot);
             bool hasVts = !string.IsNullOrEmpty(curVtsSa) && BackupStore.HasCommittedSnapshot(VtsOptimizer.Scope, curVtsSa);
             if (hasMate && MateOptimizer.IsMateRunning()) throw new Exception("请先完全退出「抖音直播伴侣」，再执行还原。");
@@ -428,6 +479,7 @@ namespace MateLite.Core {
             var parts = new List<string>();
             if (hasMate) { int m = BackupStore.RestoreLatestSnapshot(MateOptimizer.Scope, curMateRoot); if (m > 0) parts.Add("伴侣 " + m + " 个文件"); }
             if (hasVts) { int v = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa); if (v > 0) parts.Add("VTS " + v + " 个文件"); }
+            if (SystemTuner.RestoreVtsUnityWindowBackup()) parts.Add("VTS Unity 窗口注册表");
             if (SystemTuner.RestoreGameModeBackup()) parts.Add("Windows 游戏模式");
             return parts.Count == 0 ? "没有可还原的操作快照或系统变更。" : "已还原：" + string.Join(" · ", parts);
         }

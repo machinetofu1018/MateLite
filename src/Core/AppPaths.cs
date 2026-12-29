@@ -57,7 +57,10 @@ namespace MateLite.Core {
         public static string ConfigFile { get { return Path.Combine(LocalRoot, "config.json"); } }
         public static string BackupRoot { get { return Path.Combine(LocalRoot, "Backups"); } }
         public static string BenchmarkRoot { get { return Path.Combine(LocalRoot, "Benchmarks"); } }
-        public static string RecoveryLedgerFile { get { return Path.Combine(LocalRoot, "active-isolation.json"); } }
+        // 中-02: Scope WAL ledger file per Windows session ID to match Local\ cross-process mutex scope
+        public static string RecoveryLedgerFile {
+            get { return Path.Combine(LocalRoot, "active-isolation-s" + Process.GetCurrentProcess().SessionId + ".json"); }
+        }
 
         public static readonly string MateAppData = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -322,6 +325,9 @@ namespace MateLite.Core {
         public bool GameModeChanged;
         public bool GameModeRestored;
         public GameModeBackup GameModeOriginal;
+        public bool VtsWindowChanged;
+        public bool VtsWindowRestored;
+        public VtsWindowBackup VtsWindowOriginal;
     }
 
     /// <summary>
@@ -448,11 +454,19 @@ namespace MateLite.Core {
         /// <summary>
         /// Zero-window transactional batch commit (fixes H-R06, H-R09, M-R10).
         /// </summary>
-        public static string CommitBatch(string scope, string sourceRoot, List<PlannedFileWrite> writes, string parentBatchId = "") {
+        public static string AllocateTxId(string scope) {
+            long seq = NextSequence(SnapshotsDir(scope));
+            return string.Format("{0:D6}-{1}-{2}", seq, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"), Guid.NewGuid().ToString("N").Substring(0, 6));
+        }
+
+        public static string CommitBatch(string scope, string sourceRoot, List<PlannedFileWrite> writes, string parentBatchId = "", string preallocatedTxId = null) {
             if (writes == null || writes.Count == 0) return "";
             string normRoot = Path.GetFullPath(sourceRoot);
-            long seq = NextSequence(SnapshotsDir(scope));
-            string txId = string.Format("{0:D6}-{1}-{2}", seq, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"), Guid.NewGuid().ToString("N").Substring(0, 6));
+            string txId = string.IsNullOrEmpty(preallocatedTxId) ? AllocateTxId(scope) : preallocatedTxId;
+            long seq = 0;
+            int dash = txId.IndexOf('-');
+            if (dash > 0) long.TryParse(txId.Substring(0, dash), out seq);
+            if (seq <= 0) seq = NextSequence(SnapshotsDir(scope));
             string txDir = Path.Combine(SnapshotsDir(scope), txId);
             Directory.CreateDirectory(txDir);
 
@@ -543,11 +557,49 @@ namespace MateLite.Core {
             }
         }
 
+        /// <summary>
+        /// Idempotent restore by txId: also recognizes already-archived restored transactions (fixes 高-02 & 高-03).
+        /// </summary>
         public static int RestoreByTxId(string scope, string trustedCurrentRoot, string txId) {
             string txDir = Path.Combine(SnapshotsDir(scope), txId);
             string mf = Path.Combine(txDir, "manifest.json");
-            if (!File.Exists(mf)) throw new FileNotFoundException("未找到指定事务清单：" + txId);
-            return RestoreFromManifestDir(scope, trustedCurrentRoot, txDir, txId);
+            if (!File.Exists(mf)) {
+                // 高-03: Check if already archived in restored/ -> treat as idempotent success!
+                string archMf = Path.Combine(ScopeRoot(scope), "restored", txId, "manifest.json");
+                if (File.Exists(archMf)) {
+                    var arch = new JavaScriptSerializer().Deserialize<BackupManifest>(File.ReadAllText(archMf, Encoding.UTF8));
+                    if (arch != null && arch.State == "restored" && string.Equals(arch.TransactionId, txId, StringComparison.OrdinalIgnoreCase))
+                        return 0;
+                }
+                throw new FileNotFoundException("未找到指定事务清单：" + txId);
+            }
+            return RestoreFromManifestDir(scope, trustedCurrentRoot, txDir, txId, true);
+        }
+
+        public static bool HasNewerStandaloneSnapshotThan(string scope, string trustedCurrentRoot, long minSequence) {
+            string dir = SnapshotsDir(scope);
+            if (!Directory.Exists(dir)) return false;
+            var js = new JavaScriptSerializer();
+            string normRoot = Path.GetFullPath(trustedCurrentRoot);
+            foreach (var sub in Directory.GetDirectories(dir)) {
+                string mf = Path.Combine(sub, "manifest.json");
+                if (!File.Exists(mf)) continue;
+                try {
+                    var m = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
+                    if (m != null && string.IsNullOrEmpty(m.ParentBatchId) && m.State == "committed" &&
+                        m.Sequence > minSequence &&
+                        string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                } catch { }
+            }
+            return false;
+        }
+
+        public static long GetSnapshotSequence(string scope, string txId) {
+            if (string.IsNullOrEmpty(txId)) return 0;
+            int dash = txId.IndexOf('-');
+            long n;
+            return dash > 0 && long.TryParse(txId.Substring(0, dash), out n) ? n : 0;
         }
 
         public static int RestoreLatestSnapshot(string scope, string trustedCurrentRoot) {
@@ -567,13 +619,17 @@ namespace MateLite.Core {
                 } catch (Exception ex) {
                     throw new InvalidDataException("检测到损坏的备份清单（" + sub + "），已中止以防误选旧快照：" + ex.Message, ex);
                 }
-                if (m == null || m.State != "committed" || m.Files == null || m.Files.Count == 0) continue;
+                if (m == null || m.Files == null || m.Files.Count == 0) continue;
+                // 高-02: Allow recovering preparing / rollback_failed / committed snapshots!
+                if (m.State != "committed" && m.State != "preparing" && m.State != "rollback_failed" && m.State != "restoring") continue;
+                // 高-04: Do not let standalone restore consume a snapshot owned by an active unified batch!
+                if (!string.IsNullOrEmpty(m.ParentBatchId)) continue;
                 if (!string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase)) continue;
                 candidates.Add(Tuple.Create(sub, m));
             }
             if (candidates.Count == 0) return 0;
             var latest = candidates.OrderByDescending(c => c.Item2.Sequence).First();
-            return RestoreFromManifestDir(scope, trustedCurrentRoot, latest.Item1, latest.Item2.TransactionId);
+            return RestoreFromManifestDir(scope, trustedCurrentRoot, latest.Item1, latest.Item2.TransactionId, false);
         }
 
         sealed class RestoreStep {
@@ -587,19 +643,24 @@ namespace MateLite.Core {
         /// <summary>
         /// Derives target paths strictly from TrustedKeyMap + currentSourceRoot and verifies txId/scope/state/SHA-256 (fixes H-R06, H-R09, M-R09).
         /// </summary>
-        static int RestoreFromManifestDir(string scope, string trustedCurrentRoot, string txDir, string expectedTxId) {
+        static int RestoreFromManifestDir(string scope, string trustedCurrentRoot, string txDir, string expectedTxId, bool allowAlreadyRestored) {
             string mf = Path.Combine(txDir, "manifest.json");
             var js = new JavaScriptSerializer();
             var manifest = js.Deserialize<BackupManifest>(File.ReadAllText(mf, Encoding.UTF8));
             if (manifest == null || manifest.Files == null || manifest.Files.Count == 0)
                 throw new InvalidDataException("备份清单无效：" + mf);
 
-            // H-R09: Verify manifest TransactionId, Scope, State, and current discovered source root
             if (!string.Equals(manifest.Scope, scope, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("备份清单作用域不匹配：" + manifest.Scope);
             if (!string.IsNullOrEmpty(expectedTxId) && !string.Equals(manifest.TransactionId, expectedTxId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("备份清单事务编号不匹配：" + manifest.TransactionId);
-            if (manifest.State != "committed" && manifest.State != "restoring")
+            // 高-03: Idempotent return if already restored (e.g. archive move failed on previous run)
+            if (manifest.State == "restored") {
+                if (allowAlreadyRestored) return 0;
+                throw new InvalidOperationException("备份清单已完成还原：" + manifest.TransactionId);
+            }
+            // 高-02: Allow recovering interrupted preparing / rollback_failed / restoring snapshots
+            if (manifest.State != "committed" && manifest.State != "restoring" && manifest.State != "preparing" && manifest.State != "rollback_failed")
                 throw new InvalidOperationException("备份清单状态不可还原：" + manifest.State);
 
             string normRoot = Path.GetFullPath(trustedCurrentRoot);

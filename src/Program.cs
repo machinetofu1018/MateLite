@@ -10,9 +10,9 @@ using MateLite.UI;
 
 [assembly: AssemblyTitle("伴侣轻跑 · MateLite")]
 [assembly: AssemblyProduct("MateLite")]
-[assembly: AssemblyVersion("0.6.3.0")]
-[assembly: AssemblyFileVersion("0.6.3.0")]
-[assembly: AssemblyInformationalVersion("0.6.3-preview")]
+[assembly: AssemblyVersion("0.6.4.0")]
+[assembly: AssemblyFileVersion("0.6.4.0")]
+[assembly: AssemblyInformationalVersion("0.6.4-preview")]
 
 namespace MateLite {
     public static class Program {
@@ -49,7 +49,7 @@ namespace MateLite {
                 if (testMode) {
                     // H-R01: --test ALWAYS uses a brand-new random temp root strictly disjoint from production LocalRoot!
                     string prodRoot = AppPaths.ProductionLocalRoot;
-                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite063TestRoot_" + Guid.NewGuid().ToString("N"));
+                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite064TestRoot_" + Guid.NewGuid().ToString("N"));
                     if (AppPaths.PathsOverlap(isolatedTestRoot, prodRoot))
                         throw new InvalidOperationException("测试目录不得与正式数据目录重合或包含。");
                     Directory.CreateDirectory(isolatedTestRoot);
@@ -112,7 +112,7 @@ namespace MateLite {
                     string failPath = !string.IsNullOrEmpty(testOutputDir) ? Path.Combine(testOutputDir, "test-failure.txt") : Path.Combine(Path.GetTempPath(), "matelite-test-failure.txt");
                     try { File.WriteAllText(failPath, ex.ToString()); } catch { }
                 } else {
-                    MessageBox.Show(ex.Message, "伴侣轻跑 0.6.3", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show(ex.Message, "伴侣轻跑 0.6.4", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
                 return 1;
             } finally {
