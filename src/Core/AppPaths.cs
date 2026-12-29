@@ -603,6 +603,36 @@ namespace MateLite.Core {
         }
 
         /// <summary>
+        /// Explicit v2 + legacy pre-0.6.5 BackupManifest schema validation (supports restoring valid older 0.6.1-0.6.4 backups while rejecting corrupted/unknown schemas).
+        /// </summary>
+        static bool ValidateBackupManifestSchema(Dictionary<string, object> raw, BackupManifest m, out string reason) {
+            reason = "";
+            if (raw == null || m == null) { reason = "清单不是有效 JSON 对象"; return false; }
+            if (m.Sequence <= 0 || string.IsNullOrWhiteSpace(m.TransactionId) || string.IsNullOrWhiteSpace(m.Scope) || string.IsNullOrWhiteSpace(m.SourceRoot)) {
+                reason = "缺少必填元数据（Sequence/TransactionId/Scope/SourceRoot）";
+                return false;
+            }
+            if (raw.ContainsKey("SchemaVersion")) {
+                if (raw["SchemaVersion"] == null) { reason = "SchemaVersion 为空"; return false; }
+                int ver;
+                try { ver = Convert.ToInt32(raw["SchemaVersion"]); } catch { reason = "SchemaVersion 类型无效"; return false; }
+                if (ver != 2) { reason = "不支持的 SchemaVersion=" + ver; return false; }
+                if (m.GlobalSeq <= 0) { reason = "v2 清单缺少有效 GlobalSeq"; return false; }
+                return true;
+            }
+            // Explicit legacy pre-0.6.5 format: no SchemaVersion & no GlobalSeq, must have valid non-empty file entries with full SHA-256!
+            if (raw.ContainsKey("GlobalSeq")) { reason = "半完整清单（无 SchemaVersion 却含 GlobalSeq）"; return false; }
+            if (m.Files == null || m.Files.Count == 0) { reason = "旧版清单不含文件条目"; return false; }
+            foreach (var f in m.Files) {
+                if (f == null || string.IsNullOrWhiteSpace(f.Key) || string.IsNullOrWhiteSpace(f.Sha256) || f.Sha256.Length != 64 || f.ByteLength < 0) {
+                    reason = "旧版清单文件校验字段不完整";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Bidirectional ordering guard (高-09 & A-H08): rejects corrupted or missing manifest inside active snapshot dir instead of silently skipping!
         /// </summary>
         public static bool HasNewerStandaloneSnapshotThanGlobal(string scope, string trustedCurrentRoot, long thanGlobalSeq) {
@@ -617,8 +647,9 @@ namespace MateLite.Core {
                 string rawText = File.ReadAllText(mf, Encoding.UTF8);
                 var raw = js.Deserialize<Dictionary<string, object>>(rawText);
                 var m = js.Deserialize<BackupManifest>(rawText);
-                if (raw == null || m == null || !raw.ContainsKey("SchemaVersion") || Convert.ToInt32(raw["SchemaVersion"]) != 2)
-                    throw new InvalidDataException("检测到损坏或版本不兼容的独立快照清单：" + mf + "，已中止防越序覆盖。");
+                string errReason;
+                if (!ValidateBackupManifestSchema(raw, m, out errReason))
+                    throw new InvalidDataException("检测到损坏或版本不兼容的独立快照清单：" + mf + "（" + errReason + "），已中止防越序覆盖。");
                 if (string.IsNullOrEmpty(m.ParentBatchId) && m.State != "restored" &&
                     m.GlobalSeq > thanGlobalSeq &&
                     string.Equals(Path.GetFullPath(m.SourceRoot), normRoot, StringComparison.OrdinalIgnoreCase))
@@ -831,8 +862,9 @@ namespace MateLite.Core {
                     string rawText = File.ReadAllText(mf, Encoding.UTF8);
                     var raw = js.Deserialize<Dictionary<string, object>>(rawText);
                     m = js.Deserialize<BackupManifest>(rawText);
-                    if (raw == null || m == null || !raw.ContainsKey("SchemaVersion") || Convert.ToInt32(raw["SchemaVersion"]) != 2)
-                        throw new InvalidDataException("缺失或不支持的 SchemaVersion");
+                    string errReason;
+                    if (!ValidateBackupManifestSchema(raw, m, out errReason))
+                        throw new InvalidDataException(errReason);
                 } catch (Exception ex) {
                     throw new InvalidDataException("检测到损坏的备份清单（" + sub + "），已中止以防误选旧快照：" + ex.Message, ex);
                 }
@@ -873,13 +905,9 @@ namespace MateLite.Core {
             string rawMf = File.ReadAllText(mf, Encoding.UTF8);
             var rawDict = js.Deserialize<Dictionary<string, object>>(rawMf);
             var manifest = js.Deserialize<BackupManifest>(rawMf);
-            if (manifest == null || rawDict == null)
-                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单损坏：" + mf };
-            // A-H06: Explicitly enforce SchemaVersion == 2 and valid sequence/globalSeq from raw JSON!
-            if (!rawDict.ContainsKey("SchemaVersion") || rawDict["SchemaVersion"] == null || Convert.ToInt32(rawDict["SchemaVersion"]) != 2)
-                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单缺少或包含不支持的 SchemaVersion：" + mf };
-            if (manifest.Sequence <= 0 || manifest.GlobalSeq <= 0)
-                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单序号无效：" + mf };
+            string schemaErr;
+            if (!ValidateBackupManifestSchema(rawDict, manifest, out schemaErr))
+                return new TxRestoreResult { Status = TxRestoreStatus.CorruptedOrMissingSnapshot, Message = "备份清单校验失败（" + schemaErr + "）：" + mf };
 
             bool hasFiles = manifest.Files != null && manifest.Files.Count > 0;
             if (!hasFiles && !manifest.VtsWindowChanged)
