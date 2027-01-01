@@ -1,8 +1,10 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -14,11 +16,13 @@ using MateLite.Core;
 
 namespace MateLite.UI {
     public sealed class MainWindow : Window {
-        public const string AppTitle = "伴侣轻跑 · MateLite 0.6.7 预览版";
+        public const string AppTitle = "伴侣轻跑 · MateLite 0.7.0 预览版";
         public AppConfig Config { get; private set; }
         public CpuTopologyInfo Topology { get; private set; }
         public bool IsIsolationRunning { get { return isolator.IsRunning; } }
         public bool IsTelemetryAllocated { get { return telemetry != null; } }
+        internal bool IsMonitoring { get { return pollTimer.IsEnabled || pipeline != null || telemetry != null; } }
+        internal bool HasIsolationTargets { get { return BuildPolicy().HasTargets; } }
         public bool IsIsolationEffectivelyActive {
             get {
                 var st = isolator.LastStatus;
@@ -31,15 +35,24 @@ namespace MateLite.UI {
         bool homeSamplingPaused;
         bool updatingDebugSwitch;
         readonly bool isTestMode;
+        BenchmarkHotkey benchmarkKey;
+        internal string BenchmarkHotkeyText { get { return benchmarkKey == null ? BenchmarkHotkey.Hint : benchmarkKey.Text; } }
+        internal bool HasBenchmarkHotkey { get { return benchmarkKey != null && benchmarkKey.Active; } }
 
         readonly IsolatorClient isolator = new IsolatorClient();
         TelemetryEngine telemetry; // Lazily created ONLY when DebugMode == true (zero PDH/NVML cost in Clean Mode!)
+        TelemetryEngine homeSampleInFlight;
+        bool resetHomeBaseline;
+        volatile PipelineDiagnostics pipeline;
+        bool updatingPipeline;
         readonly DispatcherTimer pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        // Only a manually started worker needs IPC status checks. Never sample from this timer.
+        readonly DispatcherTimer workerTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
 
         readonly Grid contentDeck = new Grid();
-        readonly Button[] navButtons = new Button[3];
-        readonly TextBlock[] navIcons = new TextBlock[3];
-        readonly TextBlock[] navLabels = new TextBlock[3];
+        readonly Button[] navButtons = new Button[4];
+        readonly TextBlock[] navIcons = new TextBlock[4];
+        readonly TextBlock[] navLabels = new TextBlock[4];
         Ellipse sidebarDot;
         TextBlock sidebarStatus, toastTitle, toastBody;
         CheckBox debugModeSwitch;
@@ -49,6 +62,7 @@ namespace MateLite.UI {
         public HomePage Home { get; private set; }
         public TunePage Tune { get; private set; }
         public VerifyPage Verify { get; private set; }
+        internal PipelinePage Pipeline { get; private set; }
         int currentPage;
 
         Forms.NotifyIcon tray;
@@ -94,12 +108,13 @@ namespace MateLite.UI {
             ApplyDebugMode(Config.DebugMode, false);
 
             pollTimer.Tick += delegate { PollTick(); };
+            workerTimer.Tick += delegate { CheckWorker(); };
             Loaded += delegate {
+                SyncBenchmarkHotkey();
                 if (!testMode) {
                     var rec = CoreIsolator.RecoverOrphanedEntries();
                     if (!rec.IsClean) ShowToast("检测到未还原的残留调度", "上次异常退出残留未还原项（" + rec.UnresolvedProcesses + "），请检查权限或重启伴侣。", true);
                 }
-                Home.RefreshCleanOverview();
                 if (Config.DebugMode) PollTick();
                 UpdatePollTimerState();
             };
@@ -109,11 +124,43 @@ namespace MateLite.UI {
             };
             Closed += delegate {
                 exiting = true;
+                ReleaseBenchmarkHotkey();
                 pollTimer.Stop();
+                workerTimer.Stop();
                 isolator.Dispose();
                 DisposeTelemetry();
                 DisposeTray();
             };
+        }
+
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e) {
+            base.OnClosing(e);
+            if (!e.Cancel) ReleaseBenchmarkHotkey();
+        }
+
+        void ReleaseBenchmarkHotkey() {
+            if (benchmarkKey == null) return;
+            benchmarkKey.Dispose();
+            benchmarkKey = null;
+        }
+
+        void SyncBenchmarkHotkey() {
+            if (!Config.DebugMode || exiting || isTestMode) {
+                ReleaseBenchmarkHotkey();
+            } else if (benchmarkKey == null && IsLoaded) {
+                var source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && !source.IsDisposed) {
+                    benchmarkKey = new BenchmarkHotkey(source, () => {
+                        var registration = benchmarkKey;
+                        // Dispatch after WndProc and ignore a queued message after debug mode changes.
+                        Dispatcher.BeginInvoke(new Action(() => {
+                            if (!exiting && Config.DebugMode && registration == benchmarkKey && HasBenchmarkHotkey)
+                                Verify.ToggleFromHotkey();
+                        }));
+                    });
+                }
+            }
+            Verify.UpdateHotkeyHint();
         }
 
         void BuildLayout() {
@@ -143,7 +190,7 @@ namespace MateLite.UI {
             bt.Children.Add(Theme.Text("伴侣轻跑", 17.5, Theme.Ink, true));
             var verRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
             verRow.Children.Add(Theme.Text("MateLite", 12, Theme.Subtle, true));
-            var vPill = Theme.Pill("0.6.7", Theme.CyanSoft, Theme.Cyan, 11);
+            var vPill = Theme.Pill("0.7.0", Theme.CyanSoft, Theme.Cyan, 11);
             vPill.Margin = new Thickness(7, 0, 0, 0);
             vPill.Padding = new Thickness(7, 1, 7, 1);
             verRow.Children.Add(vPill);
@@ -168,7 +215,7 @@ namespace MateLite.UI {
 
             var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0) };
             sidebarDot = new Ellipse { Width = 8, Height = 8, Fill = Theme.Brush(Theme.Subtle), Margin = new Thickness(0, 0, 8, 0) };
-            sidebarStatus = Theme.Text("隔离待机", 13, Theme.Muted, true);
+            sidebarStatus = Theme.Text("Windows 默认调度", 13, Theme.Muted, true);
             statusRow.Children.Add(sidebarDot);
             statusRow.Children.Add(sidebarStatus);
             bottomStack.Children.Add(statusRow);
@@ -178,9 +225,9 @@ namespace MateLite.UI {
 
             // Navigation Pills (Generous 15px font, clean rounded fill)
             var navStack = new StackPanel();
-            string[] labels = { "轻跑控制台", "优化配置", "60 秒评测" };
-            int[] glyphs = { 0xE80F, 0xE713, 0xE9D2 };
-            for (int i = 0; i < 3; i++) {
+            string[] labels = { "轻跑控制台", "优化配置", "60 秒评测", "捕获体检" };
+            int[] glyphs = { 0xE80F, 0xE713, 0xE9D2, 0xE714 };
+            foreach (int i in new[] { 0, 1, 3, 2 }) {
                 int idx = i;
                 var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var ic = Theme.Glyph(glyphs[i], Theme.Muted, 16);
@@ -236,13 +283,15 @@ namespace MateLite.UI {
             Grid.SetRow(capBorder, 0);
             rightGrid.Children.Add(capBorder);
 
-            // Build 3 pages
+            // Keep the diagnostic view empty until Debug Mode is enabled.
             Home = new HomePage(this);
             Tune = new TunePage(this);
             Verify = new VerifyPage(this);
             contentDeck.Children.Add(Home.Root);
             contentDeck.Children.Add(Tune.Root);
             contentDeck.Children.Add(Verify.Root);
+            contentDeck.Children.Add(new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch });
             Grid.SetRow(contentDeck, 1);
             rightGrid.Children.Add(contentDeck);
 
@@ -295,15 +344,21 @@ namespace MateLite.UI {
             try { if (debugModeSwitch != null) debugModeSwitch.IsChecked = enabled; }
             finally { updatingDebugSwitch = false; }
 
+            SyncBenchmarkHotkey();
             if (enabled) {
                 if (telemetry == null) telemetry = new TelemetryEngine();
+                if (pipeline == null && (!isTestMode || AppPaths.IsIsolatedRoot)) pipeline = new PipelineDiagnostics();
+                if (Pipeline == null) {
+                    Pipeline = new PipelinePage(this);
+                    ((ContentControl)contentDeck.Children[3]).Content = Pipeline.Root;
+                }
                 navLabels[0].Text = "监控与隔离";
-                navButtons[2].Visibility = Visibility.Visible;
+                navButtons[2].Visibility = navButtons[3].Visibility = Visibility.Visible;
             } else {
                 DisposeTelemetry();
                 navLabels[0].Text = "轻跑控制台";
-                navButtons[2].Visibility = Visibility.Collapsed;
-                if (currentPage == 2) Navigate(0);
+                navButtons[2].Visibility = navButtons[3].Visibility = Visibility.Collapsed;
+                if (currentPage >= 2) Navigate(0);
             }
 
             if (trayVerifyItem != null) trayVerifyItem.Visible = enabled;
@@ -314,30 +369,30 @@ namespace MateLite.UI {
             if (enabled && currentPage == 0 && !isTestMode) {
                 ResumeHomeBaseline();
                 PollTick();
-            } else if (!enabled) {
-                Home.RefreshCleanOverview();
             }
 
             if (showToast) {
                 ShowToast(
                     enabled ? "已开启调试模式" : "已切回极简零监控模式",
-                    enabled ? "已解锁实时曲线、核心拓扑图与 60 秒评测。" : "已停止全部后台采样并释放监控句柄。",
+                    enabled ? "已开启实时曲线、捕获体检与 60 秒评测。" : "已停止后台采样和日志读取，释放监控句柄。",
                     false);
             }
         }
 
         void DisposeTelemetry() {
+            pipeline = null;
+            Pipeline = null;
+            ((ContentControl)contentDeck.Children[3]).Content = null;
             if (telemetry != null) {
-                try { telemetry.Dispose(); } catch { }
+                // An in-flight read owns its native handles until it completes.
+                if (homeSampleInFlight != telemetry) telemetry.Dispose();
                 telemetry = null;
             }
         }
 
         void UpdatePollTimerState() {
-            if (isTestMode) { pollTimer.Stop(); return; }
-            bool needTimer = Config.DebugMode || isolator.IsRunning || wasWorkerRunning;
-            if (needTimer && !pollTimer.IsEnabled) pollTimer.Start();
-            else if (!needTimer && pollTimer.IsEnabled) pollTimer.Stop();
+            pollTimer.IsEnabled = !isTestMode && !exiting && Config.DebugMode;
+            workerTimer.IsEnabled = !isTestMode && !exiting && (isolator.IsRunning || wasWorkerRunning);
         }
 
         Button CaptionIcon(int glyph, string tip, Action act) {
@@ -374,16 +429,16 @@ namespace MateLite.UI {
 
         void ResumeHomeBaseline() {
             homeSamplingPaused = false;
-            if (telemetry != null) telemetry.ResetBaselines();
+            resetHomeBaseline = true;
             if (Home != null) Home.NotifySamplingPaused();
         }
 
         public void Navigate(int index) {
-            if (index == 2 && !Config.DebugMode) index = 0;
+            if (index < 0 || index >= navButtons.Length || (index >= 2 && !Config.DebugMode)) index = 0;
             if (currentPage == 0 && index != 0) MarkHomePaused();
             bool returningHome = (currentPage != 0 && index == 0);
             currentPage = index;
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < navButtons.Length; i++) {
                 bool active = (i == index);
                 contentDeck.Children[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
                 navButtons[i].Background = Theme.Brush(active ? Theme.CardAltBg : Theme.SidebarBg);
@@ -393,7 +448,11 @@ namespace MateLite.UI {
             if (returningHome && Config.DebugMode) ResumeHomeBaseline();
             if (index == 0 && !Config.DebugMode) Home.RefreshCleanOverview();
             if (index == 1) Tune.RefreshAudits();
-            if (index == 2) Verify.ReloadHistory();
+            if (index == 2) {
+                Verify.ReloadHistory();
+                if (Config.DebugMode && !isTestMode && !Verify.IsRunning) Verify.RefreshPreflight();
+            }
+            if (index == 3) RefreshPipeline();
         }
 
         public void NavigateToTuneTab(int tabIndex) {
@@ -406,28 +465,22 @@ namespace MateLite.UI {
         public void RefreshAll() {
             Tune.RefreshAudits();
             Home.RefreshCleanOverview();
-            if (Config.DebugMode || isolator.IsRunning) PollTick();
+            if (Config.DebugMode) PollTick();
         }
 
         IsolationPolicy BuildPolicy() {
-            return new IsolationPolicy {
-                GameProcess = Config.GameProcess,
-                AlwaysActive = Config.IsolateAlways,
-                IsolateMateUi = Config.IsolateMateUi,
-                IsolateLive2D = Config.UseLive2D && Config.IsolateLive2D,
-                CapElectronCpu = Config.CapElectronCpu,
-                ElectronCpuCapPercent = Config.ElectronCpuCapPercent,
-                LowerPriority = Config.LowerBackgroundPriority,
-                DelaySeconds = Config.DelaySeconds
-            };
+            return IsolationPolicy.FromConfig(Config, Topology);
         }
 
         public async void SyncWorkerPolicy() {
-            if (!isolator.IsRunning || syncingWorker) return;
+            if (!isolator.IsRunning) { Home.UpdateIsolation(false, null); return; }
+            if (togglingWorker) return;
+            if (!HasIsolationTargets) { ToggleIsolation(); return; }
+            if (syncingWorker) return;
             syncingWorker = true;
             try {
                 var st = await isolator.SyncAsync(BuildPolicy(), 1200);
-                UpdateIsolationUi(isolator.IsRunning, st);
+                if (!togglingWorker) UpdateIsolationUi(isolator.IsRunning, st);
             } finally { syncingWorker = false; }
         }
 
@@ -463,6 +516,10 @@ namespace MateLite.UI {
                     UpdatePollTimerState();
                     return;
                 }
+                if (!HasIsolationTargets) {
+                    NavigateToTuneTab(0);
+                    return;
+                }
                 bool elevate = Config.WorkerAsAdmin;
                 if (!elevate && CoreIsolator.NeedsElevationForMate()) {
                     var ans = MessageBox.Show(this,
@@ -479,7 +536,7 @@ namespace MateLite.UI {
                     UpdateIsolationUi(isolator.IsRunning, st);
                     UpdatePollTimerState();
                     string startMsg = st != null && st.IsolatedProcesses > 0
-                        ? "已隔离 " + st.IsolatedProcesses + " 个后台进程，游戏核心已就绪。"
+                        ? "已隔离 " + st.IsolatedProcesses + " 个后台进程。"
                         : "后台隔离引擎已就绪（" + (st != null ? st.State : "等待目标") + "）。";
                     ShowToast("核心隔离已启动", startMsg, false);
                 } catch (Exception ex) {
@@ -504,7 +561,7 @@ namespace MateLite.UI {
             Home.UpdateIsolation(running, st);
             if (!running) {
                 sidebarDot.Fill = Theme.Brush(Theme.Subtle);
-                sidebarStatus.Text = "隔离待机";
+                sidebarStatus.Text = "Windows 默认调度";
                 sidebarStatus.Foreground = Theme.Brush(Theme.Muted);
             } else {
                 bool warn = st != null && ((st.Errors > 0 && st.IsolatedProcesses == 0) || !st.FullyRestored || st.ExternalConflicts > 0);
@@ -514,7 +571,7 @@ namespace MateLite.UI {
             }
         }
 
-        void PollTick() {
+        void CheckWorker() {
             if (isolator.IsRunning) {
                 SyncWorkerPolicy();
             } else if (wasWorkerRunning && !togglingWorker) {
@@ -525,13 +582,69 @@ namespace MateLite.UI {
                 ShowToast("隔离后台进程已意外退出", rec.IsClean ? "已自动核对并还原残留状态。" : "仍有未确认还原项，请重启直播伴侣。", true);
             }
 
-            if (!Config.DebugMode || telemetry == null) return;
+        }
+
+        // The benchmark thread and the visible diagnostic page share one incremental reader.
+        internal Task<PipelineSnapshot> ReadPipelineAsync(string gameProcess, bool live2D) {
+            var reader = pipeline;
+            if (reader == null || (isTestMode && !AppPaths.IsIsolatedRoot)) return Task.FromResult<PipelineSnapshot>(null);
+            return Task.Run<PipelineSnapshot>(() => {
+                lock (reader) {
+                    if (reader != pipeline) return null;
+                    try { return isTestMode ? reader.Read(gameProcess) : reader.ReadWithCamera(gameProcess, live2D); }
+                    catch (Exception) {
+                        // Preserve a reason without including raw log content or filesystem paths.
+                        return new PipelineSnapshot { StatusText = "读取伴侣日志失败，未确认本次会话" };
+                    }
+                }
+            });
+        }
+
+        internal async void RefreshPipeline() {
+            if (isTestMode || exiting || updatingPipeline || currentPage != 3 || Pipeline == null) return;
+            var page = Pipeline;
+            string game = Config.GameProcess;
+            bool live2D = Config.UseLive2D;
+            updatingPipeline = true;
+            try {
+                var result = await ReadPipelineAsync(game, live2D);
+                if (page == Pipeline && currentPage == 3 && game == Config.GameProcess && live2D == Config.UseLive2D)
+                    page.Display(result, game);
+            } finally { updatingPipeline = false; }
+        }
+
+        void PollTick() {
+            if (!Config.DebugMode || telemetry == null || isTestMode) return;
             if (!IsVisible || WindowState == WindowState.Minimized) { MarkHomePaused(); return; }
+            if (currentPage == 3) RefreshPipeline();
             if (currentPage == 0) {
                 if (homeSamplingPaused) ResumeHomeBaseline();
-                var snap = telemetry.Sample(Config.GameProcess, Config.UseLive2D);
-                Home.UpdateTelemetry(snap);
+                SampleHome();
             }
+        }
+
+        async void SampleHome() {
+            if (homeSampleInFlight != null) return;
+            var meter = homeSampleInFlight = telemetry;
+            string game = Config.GameProcess;
+            bool live = Config.UseLive2D;
+            bool reset = resetHomeBaseline;
+            resetHomeBaseline = false;
+            TelemetrySnapshot snap = null;
+            try {
+                snap = await Task.Run(() => {
+                    if (reset) meter.ResetBaselines();
+                    return meter.Sample(game, live);
+                });
+            } catch (Exception) {
+                resetHomeBaseline = true;
+                if (meter == telemetry) ShowToast("采样暂不可用", "稍后将重新建立采样基线。", true);
+            } finally {
+                homeSampleInFlight = null;
+                if (meter != telemetry) meter.Dispose();
+            }
+            if (meter == telemetry && !homeSamplingPaused && !resetHomeBaseline &&
+                game == Config.GameProcess && live == Config.UseLive2D) Home.UpdateTelemetry(snap);
         }
 
         public void ShowToast(string title, string body, bool warning) {
@@ -566,7 +679,7 @@ namespace MateLite.UI {
                 trayVerifyItem.Visible = Config.DebugMode;
                 trayMenu.Items.Add(new Forms.ToolStripSeparator());
                 trayMenu.Items.Add("退出并还原调度", null, (s, e) => Dispatcher.BeginInvoke(new Action(Close)));
-                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.6.7", ContextMenuStrip = trayMenu };
+                tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "伴侣轻跑 · MateLite 0.7.0", ContextMenuStrip = trayMenu };
                 tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) Dispatcher.BeginInvoke(new Action(RestoreFromTray)); };
             } catch { }
         }

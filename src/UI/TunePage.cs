@@ -53,7 +53,8 @@ namespace MateLite.UI {
             refreshBtn.Margin = new Thickness(0, 0, 10, 0);
             restoreAllBtn = Theme.ActionButton("一键恢复默认", Theme.AmberSoft, Theme.Amber, RestoreEverything, 16, 9);
             restoreAllBtn.Margin = new Thickness(0, 0, 10, 0);
-            var applyAll = Theme.PrimaryButton("一键应用推荐优化", ApplyEverything, 18, 9);
+            var applyAll = Theme.PrimaryButton("一键应用配置", ApplyEverything, 18, 9);
+            applyAll.ToolTip = "应用所选伴侣与 VTS 配置，并在需要时开启 Windows 游戏模式。不会启动隔离实验。";
             btns.Children.Add(refreshBtn);
             btns.Children.Add(restoreAllBtn);
             btns.Children.Add(applyAll);
@@ -70,7 +71,7 @@ namespace MateLite.UI {
 
             // Unified Segmented Pill Track (01 - 04)
             var segGrid = new UniformGrid { Columns = 4 };
-            string[] names = { "01  核心隔离", "02  抖音伴侣", "03  VTS 降载", "04  系统环境" };
+            string[] names = { "01  调度实验", "02  抖音伴侣", "03  VTS 降载", "04  系统环境" };
             for (int i = 0; i < 4; i++) {
                 int idx = i;
                 var lbl = Theme.Text(names[i], 14.5, Theme.Muted, true);
@@ -106,7 +107,7 @@ namespace MateLite.UI {
             DockPanel.SetDock(closeFb, Dock.Right);
             fbDock.Children.Add(closeFb);
 
-            var fbLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            var fbLeft = new DockPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
             feedbackIcon = Theme.Glyph(0xE73E, Theme.Emerald, 16);
             feedbackIcon.Margin = new Thickness(0, 0, 12, 0);
             fbLeft.Children.Add(feedbackIcon);
@@ -140,49 +141,64 @@ namespace MateLite.UI {
 
             // === Tab 01: Core Isolation ===
             var c1 = new StackPanel();
-            c1.Children.Add(CardBanner("多核软隔离与网页限速", "实时生效，无需重启软件", Theme.EmeraldSoft, Theme.Emerald));
+            c1.Children.Add(CardBanner("核心隔离与网页限速", "高级实验", Theme.AmberSoft, Theme.Amber));
+            bool supported = host.Topology.IsolatedCpuSetIds.Length > 0;
+            bool allowVts = host.Topology.SupportsLive2DExperiment;
+            string scope = !supported ? "未识别可用的隔离核心，本机仅使用系统调度。"
+                : (allowVts ? "建议保持 Windows 默认调度。" : "本机仅开放网页渲染实验，VTS 与面捕保留系统调度。")
+                    + "选择目标后，在调试模式首页手动开启。";
+            c1.Children.Add(SummaryStrip(Theme.Text(scope, 13.5, Theme.InkSoft)));
+            CheckBox renderer, cap, priority, always;
             c1.Children.Add(Theme.CleanSettingRow(
-                "隔离伴侣界面与辅助进程",
-                "将弹幕与网页渲染进程放到隔离核（" + host.Topology.IsolatedRangeLabel + "），不影响推流与音频。",
-                host.Config.IsolateMateUi, v => SavePolicy(c => c.IsolateMateUi = v), out dummy));
+                "隔离伴侣网页渲染进程",
+                "实验范围为" + host.Topology.IsolatedRangeLabel + "，不调整采集合成和音频进程。",
+                supported && host.Config.IsolateMateUi, v => SavePolicy(c => c.IsolateMateUi = v), out renderer));
             c1.Children.Add(Theme.CleanSettingRow(
-                "限制伴侣网页渲染 CPU 上限（15%）",
-                "防止直播伴侣后台网页进程突刺抢占游戏算力，需同时开启伴侣隔离。",
-                host.Config.CapElectronCpu, v => SavePolicy(c => c.CapElectronCpu = v), out dummy));
-            c1.Children.Add(Theme.CleanSettingRow(
+                "限制网页渲染 CPU 上限（" + host.Config.ElectronCpuCapPercent + "%）",
+                "仅在网页隔离生效时限速。请同时检查直播界面的响应速度。",
+                host.Config.CapElectronCpu, v => SavePolicy(c => c.CapElectronCpu = v), out cap));
+            if (allowVts) c1.Children.Add(Theme.CleanSettingRow(
                 "隔离 VTube Studio 与面捕进程",
-                "将皮套渲染与面部追踪统一归拢至隔离核，减少与游戏主线程争抢。",
+                "仅在启用 Live2D 时可用。高负载下可能影响游戏帧时间。",
                 host.Config.IsolateLive2D, v => SavePolicy(c => c.IsolateLive2D = v), out dummy));
             c1.Children.Add(Theme.CleanSettingRow(
-                "降低伴侣后台调度优先级",
-                "降低非推流界面的系统调度优先级，停止隔离时自动恢复原状。",
-                host.Config.LowerBackgroundPriority, v => SavePolicy(c => c.LowerBackgroundPriority = v), out dummy));
+                "降低网页渲染进程优先级",
+                "仅在网页隔离生效时调整，停止隔离后恢复。",
+                host.Config.LowerBackgroundPriority, v => SavePolicy(c => c.LowerBackgroundPriority = v), out priority));
             c1.Children.Add(Theme.CleanSettingRow(
                 "持续隔离模式（不限游戏）",
-                "关闭时仅在选定游戏处于前台才触发隔离；开启后伴侣退到后台即持续生效。",
-                host.Config.IsolateAlways, v => SavePolicy(c => c.IsolateAlways = v), out dummy, true));
+                "默认只在目标游戏位于前台时隔离。开启后，只要伴侣在后台就持续隔离。",
+                host.Config.IsolateAlways, v => SavePolicy(c => c.IsolateAlways = v), out always, true));
+            renderer.IsEnabled = always.IsEnabled = supported;
+            Action updateDependent = delegate {
+                cap.IsEnabled = priority.IsEnabled = renderer.IsEnabled && renderer.IsChecked == true;
+                cap.Opacity = priority.Opacity = cap.IsEnabled ? 1 : 0.45;
+            };
+            renderer.Checked += delegate { updateDependent(); };
+            renderer.Unchecked += delegate { updateDependent(); };
+            updateDependent();
             tabCards[0] = Theme.Card(c1, 26, 20);
             tabCards[0].VerticalAlignment = VerticalAlignment.Top;
             deckHost.Children.Add(tabCards[0]);
 
             // === Tab 02: Douyin Live Companion ===
             var c2 = new StackPanel();
-            c2.Children.Add(CardBanner("抖音直播伴侣 · 编码与界面瘦身", "退出伴侣后应用", Theme.CyanSoft, Theme.Cyan));
+            c2.Children.Add(CardBanner("抖音直播伴侣 · 捕获与编码", "退出伴侣后应用", Theme.CyanSoft, Theme.Cyan));
             mateSummaryText = Theme.Text("正在读取直播伴侣状态…", 13.5, Theme.InkSoft);
             c2.Children.Add(SummaryStrip(mateSummaryText));
 
             c2.Children.Add(Theme.CleanSettingRow(
-                "优化 NVIDIA 硬件编码预设（降至 p4）",
-                "关闭多余的前瞻与心理视觉调优，显著减轻编码对显卡 3D 算力的附带占用。",
+                "游戏与皮套捕获源对齐输出帧率",
+                "仅调整游戏进程素材（30 / 60 FPS），不改变独立窗口素材或游戏自身的帧率。",
+                host.Config.AlignCapture60, v => SavePolicy(c => c.AlignCapture60 = v), out dummy));
+            c2.Children.Add(Theme.CleanSettingRow(
+                "高级编码 · NVIDIA 预设 P4",
+                "可选调整编码预设并关闭前瞻与心理视觉调优。可能影响画质，默认保留原编码设置。",
                 host.Config.OptimizeNvencPreset, v => SavePolicy(c => c.OptimizeNvencPreset = v), out dummy));
             c2.Children.Add(Theme.CleanSettingRow(
-                "关闭后台 AI 分析、飞行礼物与消息动效",
-                "停用精彩时刻、AI 评论等 5 项后台分析及多余礼物特效，减轻界面负担。",
-                host.Config.DisableAiAndGifts, v => SavePolicy(c => c.DisableAiAndGifts = v), out dummy));
-            c2.Children.Add(Theme.CleanSettingRow(
-                "游戏与皮套捕获源对齐输出帧率",
-                "将当前场景内的游戏与 VTS 捕获限帧对齐至直播输出帧率（30 / 60 FPS）。",
-                host.Config.AlignCapture60, v => SavePolicy(c => c.AlignCapture60 = v), out dummy, true));
+                "关闭后台 AI 分析与消息动效",
+                "可选关闭精彩时刻、AI 评论和礼物消息等功能。伴侣重启后请核对实际状态。",
+                host.Config.DisableAiAndGifts, v => SavePolicy(c => c.DisableAiAndGifts = v), out dummy, true));
 
             var b2 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 16, 0, 0) };
             var applyMate = Theme.PrimaryButton("应用伴侣优化", ApplyMateOnly, 18, 9);
@@ -213,8 +229,8 @@ namespace MateLite.UI {
                 "避免 VTS 与大型游戏争抢显卡渲染调度优先权。",
                 host.Config.DisableVtsGpuPriority, v => SavePolicy(c => c.DisableVtsGpuPriority = v), out dummy));
             c3.Children.Add(Theme.CleanSettingRow(
-                "降低面捕摄像头输入分辨率",
-                "保持你原有的 NVIDIA RTX / OpenSeeFace 面捕引擎不变，仅将高分辨率摄像头输入下调至 720p/480p。",
+                "高级选项 · 降低摄像头输入分辨率",
+                "保留原面捕引擎。请先确认摄像头支持目标分辨率、帧率和格式，否则可能无法启动面捕。",
                 host.Config.DownscaleVtsWebcam, v => SavePolicy(c => c.DownscaleVtsWebcam = v), out dummy));
             c3.Children.Add(Theme.CleanSettingRow(
                 "压缩闲置模型遮罩显存（8K → 4K）",
@@ -225,8 +241,8 @@ namespace MateLite.UI {
                 "在未使用麦克风口型时关闭多余的录音标记。",
                 host.Config.DisableUnusedVtsMicRecord, v => SavePolicy(c => c.DisableUnusedVtsMicRecord = v), out dummy));
             c3.Children.Add(Theme.CleanSettingRow(
-                "启用 Spout2 透明直通输出",
-                "开启后由轻跑托管开启 Spout2；关闭此开关则保留你原有设置不做改动。",
+                "启用 VTS 的 Spout2 发送",
+                "只开启发送，接收端需另选素材。关闭此项会保留 VTS 原设置。",
                 host.Config.ManageVtsSpout && host.Config.EnableVtsSpout, v => SavePolicy(c => { c.ManageVtsSpout = v; c.EnableVtsSpout = v; }), out dummy, true));
 
             var resRow = new DockPanel { Margin = new Thickness(0, 16, 0, 0) };
@@ -372,8 +388,8 @@ namespace MateLite.UI {
                 var m = MateOptimizer.Inspect();
                 string flyTxt = !m.UseLynxFlyMicGift.HasValue ? "未知" : (m.UseLynxFlyMicGift.Value ? "开启" : "已关闭");
                 mateSummaryText.Text = m.Installed
-                    ? string.Format("当前伴侣：{0} · 预设 {1} · 输出 {2} @ {3} FPS · 飞行礼物{4}",
-                        m.Encoder, m.Preset, m.Resolution, m.Fps >= 0 ? m.Fps.ToString() : "未知", flyTxt)
+                    ? string.Format("当前配置  {0} · 预设 {1} · 输出 {2} @ {3} FPS · 飞行礼物{4}",
+                        m.Encoder == "HEVC_NVENC_EX" ? "HEVC 硬件编码" : m.Encoder, m.Preset, m.Resolution, m.Fps >= 0 ? m.Fps.ToString() : "未知", flyTxt)
                     : "未检测到抖音直播伴侣配置目录。";
                 mateDebugText.Text = m.Installed
                     ? string.Format("版本 {0} · 码率 {1} · AI 流 {2} · 礼物动效 {3} · 捕获：{4}{5}",
@@ -419,7 +435,7 @@ namespace MateLite.UI {
                 sysSummaryText.Text = string.Format("Windows 游戏模式：{0}\n硬件加速 GPU 计划：{1} · 电源计划：{2}",
                     !s.GameModeKnown ? "查询失败" : (s.GameModeOn ? "已开启" : "未开启（建议开启）"),
                     s.HagsState, s.PowerPlan);
-                obsDebugText.Text = s.ObsBaseline + "\nGameDVR：" + s.GameDvrState + " · 伴侣 SpoutPlugin：" + (s.MateSpoutAvailable ? "已内置" : "未检测到");
+                obsDebugText.Text = s.ObsBaseline + "\nGameDVR：" + s.GameDvrState + " · 伴侣 SpoutPlugin：" + (s.MateSpoutAvailable ? "已内置，接收状态待核对" : "未检测到");
 
                 gameModeBtn.Content = s.GameModeOn ? "关闭 Windows 游戏模式" : "一键开启 Windows 游戏模式";
                 if (s.GameModeOn) {
@@ -459,7 +475,7 @@ namespace MateLite.UI {
             string msg = BatchOptimizer.ApplyAll(host.Config);
             RefreshAudits();
             host.Home.RefreshCleanOverview();
-            ShowFeedback("批量优化已生效", msg, false);
+            ShowFeedback("批量配置处理完成", msg, false);
         }
         void RestoreEverything() {
             string msg = BatchOptimizer.RestoreAllToInitial();

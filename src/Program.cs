@@ -10,9 +10,9 @@ using MateLite.UI;
 
 [assembly: AssemblyTitle("伴侣轻跑 · MateLite")]
 [assembly: AssemblyProduct("MateLite")]
-[assembly: AssemblyVersion("0.6.7.0")]
-[assembly: AssemblyFileVersion("0.6.7.0")]
-[assembly: AssemblyInformationalVersion("0.6.7-preview")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyFileVersion("0.7.0.0")]
+[assembly: AssemblyInformationalVersion("0.7.0-preview")]
 
 namespace MateLite {
     public static class Program {
@@ -47,7 +47,7 @@ namespace MateLite {
                 bool testMode = args.Contains("--test");
                 if (testMode) {
                     string prodRoot = AppPaths.ProductionLocalRoot;
-                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite067TestRoot_" + Guid.NewGuid().ToString("N"));
+                    isolatedTestRoot = Path.Combine(Path.GetTempPath(), "MateLite070TestRoot_" + Guid.NewGuid().ToString("N"));
                     if (AppPaths.PathsOverlap(isolatedTestRoot, prodRoot))
                         throw new InvalidOperationException("测试目录不得与正式数据目录重合或包含。");
                     Directory.CreateDirectory(isolatedTestRoot);
@@ -62,7 +62,7 @@ namespace MateLite {
                         testOutputDir = resolvedOut;
                     } else {
                         testOutputDir = Path.Combine(Path.GetTempPath(),
-                            "MateLite067Report_" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                            "MateLite070Report_" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
                     }
                     Directory.CreateDirectory(testOutputDir);
                 }
@@ -116,7 +116,7 @@ namespace MateLite {
                     string failPath = !string.IsNullOrEmpty(testOutputDir) ? Path.Combine(testOutputDir, "test-failure.txt") : Path.Combine(Path.GetTempPath(), "matelite-test-failure.txt");
                     try { File.WriteAllText(failPath, ex.ToString()); } catch { }
                 } else {
-                    MessageBox.Show(ex.Message, "伴侣轻跑 0.6.7", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show(ex.Message, "伴侣轻跑 0.7.0", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
                 return 1;
             } finally {

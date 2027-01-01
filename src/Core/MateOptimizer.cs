@@ -10,6 +10,8 @@ using System.Web.Script.Serialization;
 
 namespace MateLite.Core {
     public sealed class MateAudit {
+        // Configured sources only. Hidden items may still capture, and visible ones may fail.
+        internal readonly List<CaptureMaterial> Materials = new List<CaptureMaterial>();
         public bool Installed;
         public string AuditWarning = "";
         public string Version = "";
@@ -33,9 +35,14 @@ namespace MateLite.Core {
         public bool SpoutPluginAvailable;
     }
 
+    internal sealed class CaptureMaterial {
+        internal string Exe, Kind;
+        internal bool Hidden, ChromaKey;
+    }
+
     /// <summary>
     /// Hardened structured-JSON optimizer for Douyin Live Companion (0.6.3).
-    /// - Removed proven-ineffective useEffectComposer toggle (reset by companion on restart).
+    /// - Leave useEffectComposer and useLynxFlyMicGift untouched. Both reset on restart.
     /// - Strict type checking distinguishes missing encoder fields vs invalid non-string types (fixes M-R12).
     /// </summary>
     public static class MateOptimizer {
@@ -174,13 +181,22 @@ namespace MateLite.Core {
                             var d = GetDict(sc, side);
                             if (d == null) continue;
                             foreach (var item in d.Values.OfType<Dictionary<string, object>>()) {
-                                if (!Equals(StrictStr(item, "type"), "game")) continue;
+                                string kind = StrictStr(item, "type");
+                                if (kind != "game" && kind != "window") continue;
                                 var pl = GetDict(item, "payload");
                                 string exe = Path.GetFileName(StrictStr(pl, "exe") ?? "");
                                 if (string.IsNullOrEmpty(exe)) continue;
-                                a.GameSourceCount++;
+                                bool hidden = StrictBool(item, "visible") == false;
+                                var filters = GetDict(item, "filter");
+                                bool key = filters != null && filters.Values.OfType<Dictionary<string, object>>().Any(IsColorKey);
+                                a.Materials.Add(new CaptureMaterial { Exe = exe, Kind = kind, Hidden = hidden, ChromaKey = key });
                                 if (!seen.Add(exe)) a.DuplicateGameSources++;
-                                if (StrictBool(item, "visible") == false) a.HiddenGameSources++;
+                                if (kind == "window") {
+                                    labels.Add(Path.GetFileNameWithoutExtension(exe) + (key ? "（窗口抠图）" : "（独立窗口）"));
+                                    continue;
+                                }
+                                a.GameSourceCount++;
+                                if (hidden) a.HiddenGameSources++;
                                 bool? lim = StrictBool(pl, "fpsLimit");
                                 double fps = 0;
                                 bool hasFps = pl != null && pl.ContainsKey("fps") && TryExactNumber(pl["fps"], out fps);
@@ -188,13 +204,21 @@ namespace MateLite.Core {
                                     lim == true && hasFps ? fps.ToString("0.##") + "fps" : (lim == false ? "未限帧" : "未知")));
                             }
                         }
-                        a.CaptureSummary = labels.Count > 0 ? string.Join(" · ", labels) : "当前画布无游戏捕获源";
+                        a.CaptureSummary = labels.Count > 0 ? string.Join(" · ", labels) : "当前画布未识别到游戏或窗口素材";
                     }
                 }
-            } catch { warns.Add("sourceStore.json 解析异常"); }
+            } catch { a.Materials.Clear(); warns.Add("sourceStore.json 解析异常"); }
 
             a.AuditWarning = string.Join("；", warns);
             return a;
+        }
+
+        static bool IsColorKey(Dictionary<string, object> filter) {
+            int type;
+            var payload = GetDict(filter, "payload");
+            return TryGetExactInt(filter, "type", out type) && type == 2 && payload != null &&
+                payload.ContainsKey("color") && payload.ContainsKey("spill") &&
+                payload.ContainsKey("similarity") && payload.ContainsKey("smoothness");
         }
 
         public static List<PlannedFileWrite> PlanWrites(AppConfig cfg, string customAppData, out List<string> changeNotes) {
@@ -230,11 +254,6 @@ namespace MateLite.Core {
                     settingsChanged = true;
                     changeNotes.Add("关闭 PsychoVisualTuning");
                 }
-            }
-            if (cfg.DisableAiAndGifts && StrictBool(settingsDict, "useLynxFlyMicGift") == true) {
-                settingsDict["useLynxFlyMicGift"] = false;
-                settingsChanged = true;
-                changeNotes.Add("关闭飞行礼物动效");
             }
             if (settingsChanged) {
                 planned.Add(MakeWrite("settings.json", SettingsPath(appData), settingsBytes, js.Serialize(settingsDict)));
@@ -344,9 +363,9 @@ namespace MateLite.Core {
             string appData = customAppData ?? AppPaths.MateAppData;
             List<string> notes;
             var planned = PlanWrites(cfg, appData, out notes);
-            if (planned.Count == 0) return "伴侣配置已处于目标状态，无需重复写入。";
+            if (planned.Count == 0) return "没有需要写入的伴侣配置。";
             BackupStore.CommitBatch(Scope, appData, planned);
-            return "已应用伴侣优化：" + string.Join(" · ", notes);
+            return "已写入伴侣配置：" + string.Join(" · ", notes);
         }
 
         public static string RestoreLatest(string customAppData = null, bool skipProcessCheck = false) {

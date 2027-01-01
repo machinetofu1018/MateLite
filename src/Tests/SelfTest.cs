@@ -20,7 +20,7 @@ namespace MateLite.Tests {
             Directory.CreateDirectory(outputDir);
 
             var log = new StringBuilder();
-            log.AppendLine("=== MateLite 0.6.7 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
+            log.AppendLine("=== MateLite 0.7.0 SelfTest (Unit + Local Non-Admin IPC + UI Render) ===");
             log.AppendLine("TestRoot: " + testRoot + " | OutDir: " + outputDir);
 
             // 1. CPU Topology, non-contiguous formatting & numeric version compare
@@ -30,6 +30,12 @@ namespace MateLite.Tests {
             Version v9, v10;
             Assert(AppPaths.TryParseNumericVersion("9.9.9", out v9) && AppPaths.TryParseNumericVersion("10.0.1", out v10) && v10 > v9, "numeric version");
             log.AppendLine("[OK] [Unit] Topology & numeric version compare OK");
+            log.AppendLine("[OK] " + DefaultsTests.Run(testRoot));
+            log.AppendLine("[OK] " + PipelineTests.Run(testRoot));
+            log.AppendLine("[OK] " + CapturePlanTests.Run(testRoot));
+            log.AppendLine("[OK] " + PreviewWindowTests.Run());
+            TelemetryTests.Run();
+            log.AppendLine("[OK] Process attribution, GPU engine accounting, RTSS coverage and report compatibility");
 
             // 2. CoreIsolator WAL (including 高-08 applying crash window) & 100x Named Job unit test
             string isoResult = CoreIsolator.RunSelfTest();
@@ -81,6 +87,9 @@ namespace MateLite.Tests {
             File.WriteAllBytes(Path.Combine(tmpMate, @"WBStore\mateLabStore.json"), origLab);
             File.WriteAllBytes(Path.Combine(tmpMate, @"WBStore\messageStyleStore.json"), origMsg);
             File.WriteAllBytes(Path.Combine(tmpMate, @"WBStore\sourceStore.json"), origSrc);
+            var mixed = MateOptimizer.Inspect(tmpMate);
+            Assert(mixed.CaptureSummary.Contains("窗口") && mixed.DuplicateGameSources == 1,
+                "Target selected as both window and game must be reported across material types");
 
             // TOCTOU test + 中-02 verify failed preparation leaves ZERO orphan tx directories!
             var toctouPlan = MateOptimizer.PlanWrites(cfgBase, tmpMate, out notes);
@@ -158,6 +167,17 @@ namespace MateLite.Tests {
                 "VTS bounds, typed array whitelist, NVIDIA Level_6 preservation & switches");
             VtsOptimizer.RestoreLatest(tmpVts, true);
             Assert(File.ReadAllBytes(Path.Combine(tmpVts, @"Config\vts_config.json")).SequenceEqual(origVts), "VTS byte-exact restore");
+            // A legacy CPU snapshot must not replace a user's subsequent NVIDIA Broadcast selection.
+            string legacy = "{\"StringData\":[{\"Key\":\"Other\",\"Value\":\"Level_4\"},{\"Key\":\"Config_Webcam_Tracking_Quality\",\"Value\":\"Level_4\"}]," +
+                "\"IntData\":[{\"Key\":\"Config_SetWindowResX\",\"Value\":2560},{\"Key\":\"Config_SetWindowResY\",\"Value\":1440}]}";
+            string vtsFile = Path.Combine(tmpVts, @"Config\vts_config.json");
+            File.WriteAllBytes(vtsFile, bom.Concat(Encoding.UTF8.GetBytes(legacy)).ToArray());
+            VtsOptimizer.Apply(vCfg, tmpVts, true);
+            File.WriteAllBytes(vtsFile, origVts);
+            var safeRestore = VtsOptimizer.RestoreLatest(tmpVts, true);
+            var expected = legacy.Replace("Tracking_Quality\",\"Value\":\"Level_4", "Tracking_Quality\",\"Value\":\"Level_6");
+            Assert(safeRestore.Contains("NVIDIA Broadcast") && File.ReadAllBytes(vtsFile).SequenceEqual(bom.Concat(Encoding.UTF8.GetBytes(expected))),
+                "legacy VTS restore leaves the RTX selection and preserves BOM and unrelated fields");
             log.AppendLine("[OK] [Unit] VtsOptimizer 中-06 typed-array whitelist, portrait guard & byte-exact restore OK");
 
             // 7. 高-05, 高-06, 低-04: Strict GameMode + VtsWindow registry backup validation & OBS fractional FPS
@@ -183,8 +203,26 @@ namespace MateLite.Tests {
             log.AppendLine("[OK] [Synthetic] StreamApp switch & presence parity guard OK");
 
             // 9. Clean Mode (default) ZERO telemetry allocation + 01-04 tabbed TunePage + Debug Mode toggle screenshots!
-            Assert(!win.Config.DebugMode && !win.IsTelemetryAllocated, "Clean Mode default must NOT allocate TelemetryEngine!");
+            log.AppendLine("[OK] " + HotkeyTests.Run(win));
+            Assert(!win.Config.DebugMode && !win.IsMonitoring && win.Pipeline == null && !win.HasIsolationTargets,
+                "Clean Mode must start without telemetry, pipeline reader, sampling timer or isolation targets");
+            win.Navigate(3);
+            Assert(win.Home.Root.Visibility == System.Windows.Visibility.Visible, "clean mode blocks diagnostic navigation");
             win.Navigate(0); win.SaveScreenshot(Path.Combine(outputDir, "page-home-clean.png"));
+            Assert(HasAction(win.Home.Root, "一键轻跑") && HasAction(win.Home.Root, "仅检查"),
+                "Normal mode must offer one-click preview control and a read-only check");
+            var demo = new PipelineSnapshot {
+                HasLog = true, SessionPid = 42, LiveActive = true, LiveProtocol = "RTS",
+                Game = new PipelineCapture { SourceKind = "game", Mode = "WGC", Size = "2560×1440",
+                    TimeoutSeconds = 15, StreamHdCreated = true },
+                Vts = new PipelineCapture { SourceKind = "game", Mode = "Game", Size = "360×480", SharedTexture = true },
+                DisplayShown = false, DisplayAccepted = true, DisplayCleared = true
+            };
+            win.Home.Capture.Display(CapturePlan.Build(null, demo, "r5apex_dx12", true), "自检样例", "");
+            win.SaveScreenshot(Path.Combine(outputDir, "page-home-capture.png"));
+            Assert(!win.IsMonitoring && !win.HasBenchmarkHotkey && !win.IsIsolationRunning,
+                "Showing the capture summary must not enable background work");
+            win.Home.RefreshCleanOverview();
             win.NavigateToTuneTab(0); Assert(win.Tune.ActiveTab == 0, "tab 01 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab01.png"));
             win.NavigateToTuneTab(1); Assert(win.Tune.ActiveTab == 1, "tab 02 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab02.png"));
             win.NavigateToTuneTab(2); Assert(win.Tune.ActiveTab == 2, "tab 03 active"); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab03.png"));
@@ -195,15 +233,44 @@ namespace MateLite.Tests {
             Assert(win.Config.DebugMode && win.IsTelemetryAllocated, "Debug Mode ON must allocate TelemetryEngine");
             win.Navigate(0); win.SaveScreenshot(Path.Combine(outputDir, "page-home-debug.png"));
             win.NavigateToTuneTab(3); win.SaveScreenshot(Path.Combine(outputDir, "page-tune-tab04-debug.png"));
-            win.Navigate(2); win.SaveScreenshot(Path.Combine(outputDir, "page-verify.png"));
+            win.Navigate(2);
+            log.AppendLine("[OK] " + BenchmarkCheckTests.Run(win));
+            win.SaveScreenshot(Path.Combine(outputDir, "page-verify.png"));
+            win.Navigate(3);
+            Assert(win.Pipeline != null && win.IsMonitoring, "debug diagnostics enabled");
+            win.Pipeline.Display(new PipelineSnapshot {
+                HasLog = true, GameWarning = true, AudioWarning = true, Audio192To48 = true,
+                LiveActive = true, LiveProtocol = "RTMP",
+                StatusText = "界面自检样例 · 非实测数据",
+                Camera = new CameraEvidence { FinalInput = "1920×1080 @ 30 FPS", Unmatched = "1280×720 @ 30 FPS MJPEG", IsCurrentSession = true },
+                GameText = "游戏捕获超时 15 秒 · 仍为 WGC 2560×1440",
+                VtsText = "游戏捕获 · 共享纹理 1280×720",
+                Game = new PipelineCapture { TimeoutSeconds = 15 },
+                PreviewText = "1803×1014 · 隐藏并清屏 · 过渡 1803×1014",
+                ProfileTime = "21:20:21", DisplayAverage = 9, OutputAverage = 945,
+                StreamText = "游戏 StreamHD · VTS StreamHD · 会话 BMF 已初始化",
+                AudioText = "192 → 48 kHz 重采样 · 建议核对共享模式"
+            }, "r5apex_dx12");
+            win.SaveScreenshot(Path.Combine(outputDir, "page-pipeline.png"));
 
             // Switch OFF Debug Mode -> verify TelemetryEngine disposed!
             win.SetDebugMode(false, false);
-            Assert(!win.Config.DebugMode && !win.IsTelemetryAllocated, "Debug Mode OFF must dispose TelemetryEngine");
+            Assert(!win.Config.DebugMode && !win.IsMonitoring && win.Pipeline == null &&
+                win.Home.Root.Visibility == System.Windows.Visibility.Visible, "disable diagnostics and dispose telemetry");
             win.Navigate(0);
             log.AppendLine("[OK] [UI] Clean Mode zero-telemetry default, 01-04 sub-tabs & Debug Mode toggle rendered cleanly");
 
             File.WriteAllText(Path.Combine(outputDir, "selftest-report.txt"), log.ToString(), new UTF8Encoding(false));
+        }
+
+        static bool HasAction(System.Windows.DependencyObject element, string name) {
+            var button = element as System.Windows.Controls.Button;
+            if (button != null && Equals(button.Content, name) && button.IsVisible) return true;
+            foreach (object child in System.Windows.LogicalTreeHelper.GetChildren(element)) {
+                var item = child as System.Windows.DependencyObject;
+                if (item != null && HasAction(item, name)) return true;
+            }
+            return false;
         }
     }
 }

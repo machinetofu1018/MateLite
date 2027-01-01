@@ -10,7 +10,7 @@ using MateLite.Core;
 namespace MateLite.UI {
     /// <summary>
     /// Flagship minimalist HomePage (0.6.6):
-    /// - Clean Mode (default): Big calm Hero Isolation card + 3 spacious clickable status tiles (zero clutter, zero polling!).
+    /// - Clean Mode (default): Click-only capture checklist, one-click preview control and no polling.
     /// - Debug Mode: Full KPI sparklines, 60s dual area chart, CPU topology map, and per-component breakdown.
     /// </summary>
     public sealed class HomePage {
@@ -20,13 +20,9 @@ namespace MateLite.UI {
         CheckBox live2dToggle;
         TextBlock heroTitle, heroSubtitle;
 
-        // Clean Mode Hero + 3 Status Cards
         StackPanel cleanContainer;
-        Border heroStageCard, heroIconBox;
-        TextBlock heroIsoTitle, heroIsoSub, heroIconGlyph;
-        Button heroIsoBtn;
-        Border matePill, vtsPill, sysPill;
-        TextBlock mateCardDesc, vtsCardDesc, sysCardDesc;
+        internal CapturePanel Capture { get; private set; }
+        Button stopIsolation;
 
         // Debug Mode Full Dashboard
         StackPanel debugContainer;
@@ -39,7 +35,7 @@ namespace MateLite.UI {
         TextBlock[] kpiSub = new TextBlock[4];
         Charts.Sparkline[] sparks = new Charts.Sparkline[4];
         StackPanel breakdownRows;
-        TextBlock bottleneckHint;
+        TextBlock bottleneckHint, otherCpu;
 
         List<Tuple<string, string>> discoveredGames = new List<Tuple<string, string>>();
         bool bindingGames;
@@ -76,7 +72,7 @@ namespace MateLite.UI {
 
             var tBox = new StackPanel();
             heroTitle = Theme.Text("轻跑控制台", 26, Theme.Ink, true);
-            heroSubtitle = Theme.Text("一键释放直播后台占用，把游戏性能留给画面与帧率", 13.5, Theme.Muted);
+            heroSubtitle = Theme.Text("检查游戏画面与直播输出", 13.5, Theme.Muted);
             heroSubtitle.Margin = new Thickness(0, 4, 0, 0);
             tBox.Children.Add(heroTitle);
             tBox.Children.Add(heroSubtitle);
@@ -88,61 +84,13 @@ namespace MateLite.UI {
             // =========================================================================
             cleanContainer = new StackPanel();
 
-            // Hero Isolation Stage Card
-            var heroDock = new DockPanel();
-            var heroBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var isoCfgBtn = Theme.ActionButton("隔离策略", Theme.WellBg, Theme.InkSoft, () => host.NavigateToTuneTab(0), 16, 12);
-            isoCfgBtn.Margin = new Thickness(0, 0, 12, 0);
-            heroIsoBtn = Theme.PrimaryButton("开启核心隔离", () => host.ToggleIsolation(), 28, 12);
-            heroIsoBtn.FontSize = 15.5;
-            heroBtns.Children.Add(isoCfgBtn);
-            heroBtns.Children.Add(heroIsoBtn);
-            DockPanel.SetDock(heroBtns, Dock.Right);
-            heroDock.Children.Add(heroBtns);
+            Capture = new CapturePanel(host);
+            cleanContainer.Children.Add(Capture.Root);
 
-            var heroLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 20, 0) };
-            heroIconGlyph = Theme.Glyph(0xE945, Theme.Cyan, 24);
-            heroIconBox = new Border {
-                Width = 54, Height = 54,
-                CornerRadius = new CornerRadius(15),
-                Background = Theme.Brush(Theme.CyanSoft),
-                Margin = new Thickness(0, 0, 18, 0),
-                Child = heroIconGlyph
-            };
-            heroLeft.Children.Add(heroIconBox);
-
-            var heroTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            heroIsoTitle = Theme.Text("核心隔离 · 待机中", 20, Theme.Ink, true);
-            heroIsoSub = Theme.Text(BuildSimpleCoreSummary(), 14, Theme.Muted);
-            heroIsoSub.Margin = new Thickness(0, 5, 0, 0);
-            heroTextStack.Children.Add(heroIsoTitle);
-            heroTextStack.Children.Add(heroIsoSub);
-            heroLeft.Children.Add(heroTextStack);
-            heroDock.Children.Add(heroLeft);
-
-            heroStageCard = new Border {
-                Child = heroDock,
-                Background = Theme.Grad("#182131", "#141822", 15),
-                BorderBrush = Theme.Brush("#27354D"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(16),
-                Padding = new Thickness(26, 26, 26, 26),
-                Margin = new Thickness(0, 0, 0, 20)
-            };
-            cleanContainer.Children.Add(heroStageCard);
-
-            // 3 Equal-Width Minimal Status Cards (Click anywhere on card to jump to that tab!)
-            var cardsGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 20) };
-            var cardMate = BuildStatusTile(0xE714, Theme.Cyan, "抖音直播伴侣", out matePill, out mateCardDesc, () => host.NavigateToTuneTab(1));
-            cardMate.Margin = new Thickness(0, 0, 8, 0);
-            var cardVts = BuildStatusTile(0xE77B, Theme.Amber, "VTube Studio", out vtsPill, out vtsCardDesc, () => host.NavigateToTuneTab(2));
-            cardVts.Margin = new Thickness(8, 0, 8, 0);
-            var cardSys = BuildStatusTile(0xE7F4, Theme.Emerald, "系统环境", out sysPill, out sysCardDesc, () => host.NavigateToTuneTab(3));
-            cardSys.Margin = new Thickness(8, 0, 0, 0);
-            cardsGrid.Children.Add(cardMate);
-            cardsGrid.Children.Add(cardVts);
-            cardsGrid.Children.Add(cardSys);
-            cleanContainer.Children.Add(cardsGrid);
+            stopIsolation = Theme.ActionButton("停止隔离实验并还原", Theme.AmberSoft, Theme.Amber, host.ToggleIsolation);
+            stopIsolation.HorizontalAlignment = HorizontalAlignment.Left;
+            stopIsolation.Margin = new Thickness(0, 0, 0, 10);
+            cleanContainer.Children.Add(stopIsolation);
 
             // Quiet Footer Strip
             var footRow = new DockPanel { Margin = new Thickness(4, 2, 4, 0) };
@@ -150,7 +98,7 @@ namespace MateLite.UI {
             dbgJump.FontSize = 13;
             DockPanel.SetDock(dbgJump, Dock.Right);
             footRow.Children.Add(dbgJump);
-            var footNote = Theme.Text("当前处于零监控模式：不启动实时采样定时器与图表绘制，自身占用趋近于 0%。", 13, Theme.Subtle);
+            var footNote = Theme.Text("零监控模式  ·  仅在点击时读取捕获日志", 13, Theme.Muted);
             footNote.VerticalAlignment = VerticalAlignment.Center;
             footRow.Children.Add(footNote);
             cleanContainer.Children.Add(footRow);
@@ -216,10 +164,10 @@ namespace MateLite.UI {
 
             var isoBody = new StackPanel();
             var isoHead = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            dbgIsoBadge = Theme.Pill("待机中", Theme.WellBg, Theme.Muted, 12);
+            dbgIsoBadge = Theme.Pill("系统调度", Theme.WellBg, Theme.Muted, 12);
             DockPanel.SetDock(dbgIsoBadge, Dock.Right);
             isoHead.Children.Add(dbgIsoBadge);
-            isoHead.Children.Add(Theme.Text("CPU 核心隔离引擎", 15, Theme.Ink, true));
+            isoHead.Children.Add(Theme.Text("CPU 调度", 15, Theme.Ink, true));
             isoBody.Children.Add(isoHead);
 
             dbgIsoDetail = Theme.Text(host.Topology.StrategySummary, 13, Theme.Muted);
@@ -232,10 +180,13 @@ namespace MateLite.UI {
             isoBody.Children.Add(coreMapHost);
 
             var isoActions = new DockPanel();
-            var tuneLink = Theme.ActionButton("调整隔离策略", Theme.WellBg, Theme.InkSoft, () => host.NavigateToTuneTab(0), 14, 8);
+            var tuneLink = Theme.ActionButton("调度选项", Theme.WellBg, Theme.InkSoft, () => host.NavigateToTuneTab(0), 14, 8);
             DockPanel.SetDock(tuneLink, Dock.Left);
             isoActions.Children.Add(tuneLink);
-            dbgIsoBtn = Theme.PrimaryButton("开启核心隔离", () => host.ToggleIsolation(), 18, 8);
+            dbgIsoBtn = Theme.PrimaryButton("捕获体检", () => {
+                if (host.IsIsolationRunning || host.HasIsolationTargets) host.ToggleIsolation();
+                else host.Navigate(3);
+            }, 18, 8);
             dbgIsoBtn.HorizontalAlignment = HorizontalAlignment.Right;
             isoActions.Children.Add(dbgIsoBtn);
             isoBody.Children.Add(isoActions);
@@ -261,44 +212,22 @@ namespace MateLite.UI {
             breakCardBody.Children.Add(BuildTableHeader());
             breakdownRows = new StackPanel();
             breakCardBody.Children.Add(breakdownRows);
+            otherCpu = Theme.Text("", 13, Theme.Muted);
+            otherCpu.Margin = new Thickness(0, 6, 0, 0);
+            breakCardBody.Children.Add(otherCpu);
             debugContainer.Children.Add(Theme.Card(breakCardBody, 20, 16));
 
             page.Children.Add(debugContainer);
 
             Root = Theme.DarkScroll(page);
+            UpdateIsolation(false, null);
             ReloadGames();
         }
 
         string BuildSimpleCoreSummary() {
-            int isoCores = host.Topology.CoreGroups.Count(g => g.IsIsolated);
-            int gameCores = Math.Max(0, host.Topology.PhysicalCores - isoCores);
-            return string.Format("前 {0} 颗物理核优先给游戏 · 后台伴侣与 Live2D 隔离至末 {1} 核", gameCores, isoCores);
-        }
-
-        static Button BuildStatusTile(int glyph, string iconColor, string title, out Border statusPill, out TextBlock descBlock, Action onClick) {
-            var stack = new StackPanel();
-            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
-            statusPill = Theme.Pill("检测中", Theme.WellBg, Theme.Muted, 12);
-            DockPanel.SetDock(statusPill, Dock.Right);
-            top.Children.Add(statusPill);
-
-            var icBox = new Border {
-                Width = 38, Height = 38,
-                CornerRadius = new CornerRadius(10),
-                Background = Theme.Brush(Theme.WellBg),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Child = Theme.Glyph(glyph, iconColor, 18)
-            };
-            top.Children.Add(icBox);
-            stack.Children.Add(top);
-
-            stack.Children.Add(Theme.Text(title, 16.5, Theme.Ink, true));
-            descBlock = Theme.Text("正在检查配置…", 13.5, Theme.Muted);
-            descBlock.Margin = new Thickness(0, 6, 0, 0);
-            descBlock.LineHeight = 20;
-            stack.Children.Add(descBlock);
-
-            return Theme.ClickableCard(stack, onClick, 22, 20);
+            if (host.HasIsolationTargets) return host.Topology.StrategySummary + "，需手动开启";
+            return string.Format("{0} 核 {1} 线程 · 未限制伴侣与面捕的可用核心",
+                host.Topology.PhysicalCores, host.Topology.LogicalProcessors);
         }
 
         static void SetPill(Border pill, string text, string bgHex, string fgHex) {
@@ -311,12 +240,12 @@ namespace MateLite.UI {
         public void SetDebugMode(bool enabled) {
             if (enabled) {
                 heroTitle.Text = "实时监控与隔离";
-                heroSubtitle.Text = "调试模式已开启 · 每 2 秒采集直播链路 CPU / GPU 3D 与编码占用";
+                heroSubtitle.Text = "每 2 秒更新直播链路与系统资源占用";
                 cleanContainer.Visibility = Visibility.Collapsed;
                 debugContainer.Visibility = Visibility.Visible;
             } else {
                 heroTitle.Text = "轻跑控制台";
-                heroSubtitle.Text = "一键释放直播后台占用，把游戏性能留给画面与帧率";
+                heroSubtitle.Text = "检查游戏画面与直播输出";
                 cleanContainer.Visibility = Visibility.Visible;
                 debugContainer.Visibility = Visibility.Collapsed;
                 RefreshCleanOverview();
@@ -324,43 +253,7 @@ namespace MateLite.UI {
         }
 
         public void RefreshCleanOverview() {
-            try {
-                var m = MateOptimizer.Inspect();
-                if (!m.Installed) {
-                    SetPill(matePill, "未检测到", Theme.WellBg, Theme.Subtle);
-                    mateCardDesc.Text = "未找到抖音直播伴侣配置";
-                } else {
-                    bool opt = string.Equals(m.Preset, "p4", StringComparison.OrdinalIgnoreCase);
-                    SetPill(matePill, opt ? "已优化" : "可优化", opt ? Theme.EmeraldSoft : Theme.AmberSoft, opt ? Theme.Emerald : Theme.Amber);
-                    mateCardDesc.Text = string.Format("编码预设 {0} · {1} {2} FPS", m.Preset, m.Resolution, m.Fps >= 0 ? m.Fps.ToString() : "?");
-                }
-
-                if (!host.Config.UseLive2D) {
-                    SetPill(vtsPill, "已关闭", Theme.WellBg, Theme.Subtle);
-                    vtsCardDesc.Text = "纯游戏直播模式（未启用 Live2D）";
-                } else {
-                    var v = VtsOptimizer.Inspect();
-                    var uw = SystemTuner.InspectVtsUnityWindow();
-                    if (!v.Installed) {
-                        SetPill(vtsPill, "未安装", Theme.WellBg, Theme.Subtle);
-                        vtsCardDesc.Text = "未检测到 VTube Studio";
-                    } else {
-                        bool isWin720 = uw.Found && uw.FullscreenMode == 3 && uw.Width <= 1280 && uw.Height <= 720;
-                        SetPill(vtsPill, isWin720 ? "已降载" : "建议优化", isWin720 ? Theme.EmeraldSoft : Theme.AmberSoft, isWin720 ? Theme.Emerald : Theme.Amber);
-                        vtsCardDesc.Text = string.Format("{0} · 面捕 {1}", uw.Summary, v.WebcamRes);
-                    }
-                }
-
-                bool gmKnown;
-                bool gmOn = SystemTuner.ReadGameMode(out gmKnown);
-                if (!gmKnown) {
-                    SetPill(sysPill, "未知", Theme.WellBg, Theme.Muted);
-                    sysCardDesc.Text = "点击查看系统直播环境状态";
-                } else {
-                    SetPill(sysPill, gmOn ? "已开启" : "建议开启", gmOn ? Theme.EmeraldSoft : Theme.AmberSoft, gmOn ? Theme.Emerald : Theme.Amber);
-                    sysCardDesc.Text = gmOn ? "Windows 游戏模式已就绪" : "Windows 游戏模式尚未开启";
-                }
-            } catch { }
+            if (!host.Config.DebugMode) Capture.Overview();
         }
 
         static StackPanel LegendChip(string hex, string text) {
@@ -370,14 +263,20 @@ namespace MateLite.UI {
             return sp;
         }
 
-        static Grid BuildTableHeader() {
-            var g = new Grid { Margin = new Thickness(0, 2, 0, 8) };
-            double[] ws = { 2.0, 1.0, 1.8, 1.8, 0.9, 1.0 };
+        static Grid MetricGrid() {
+            var g = new Grid();
+            double[] ws = { 2.1, 1.15, 1.1, 1.1, 1, 1, 1, 1, 1.28 };
             foreach (var w in ws) g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(w, GridUnitType.Star) });
-            string[] cols = { "组件", "状态", "CPU 占比", "GPU 3D 占比", "编码", "内存" };
-            for (int i = 0; i < 6; i++) {
-                var t = Theme.Text(cols[i], 12.5, Theme.Subtle, true);
-                if (i >= 4) t.HorizontalAlignment = HorizontalAlignment.Right;
+            return g;
+        }
+
+        static Grid BuildTableHeader() {
+            var g = MetricGrid();
+            g.Margin = new Thickness(0, 2, 0, 8);
+            string[] cols = { "组件", "进程", "CPU", "3D", "复制", "计算", "编码", "解码", "内存" };
+            for (int i = 0; i < cols.Length; i++) {
+                var t = Theme.Text(cols[i], 13, Theme.Muted, true);
+                if (i >= 2) t.HorizontalAlignment = HorizontalAlignment.Right;
                 Grid.SetColumn(t, i);
                 g.Children.Add(t);
             }
@@ -408,6 +307,7 @@ namespace MateLite.UI {
             if (!string.Equals(proc, host.Config.GameProcess, StringComparison.OrdinalIgnoreCase)) {
                 host.Config.GameProcess = proc;
                 host.Config.GameDisplayName = proc;
+                RefreshCleanOverview();
                 host.SaveConfig();
                 host.SyncWorkerPolicy();
             }
@@ -421,32 +321,15 @@ namespace MateLite.UI {
         public void UpdateIsolation(bool running, IsolationStatus st) {
             bool effectivelyActive = running && st != null && st.Active && st.IsolatedProcesses > 0;
             coreMapHost.Content = Charts.CoreTopologyGrid(host.Topology, effectivelyActive);
+            stopIsolation.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
             if (!running) {
-                heroIsoBtn.Content = "开启核心隔离";
-                heroIsoBtn.Background = Theme.Grad("#38BDF8", "#60A5FA", 15);
-                heroIsoBtn.Foreground = Theme.Brush(Theme.CyanInk);
-                heroIsoTitle.Text = "核心隔离 · 待机中";
-                heroIsoSub.Text = BuildSimpleCoreSummary();
-                heroIconBox.Background = Theme.Brush(Theme.CyanSoft);
-                heroIconGlyph.Foreground = Theme.Brush(Theme.Cyan);
-                heroStageCard.BorderBrush = Theme.Brush("#27354D");
-
-                dbgIsoBtn.Content = "开启核心隔离";
+                dbgIsoBtn.Content = host.HasIsolationTargets ? "开启隔离实验" : "捕获体检";
                 dbgIsoBtn.Background = Theme.Grad("#38BDF8", "#60A5FA", 15);
                 dbgIsoBtn.Foreground = Theme.Brush(Theme.CyanInk);
-                SetPill(dbgIsoBadge, "待机中", Theme.WellBg, Theme.Muted);
-                dbgIsoDetail.Text = host.Topology.StrategySummary;
+                SetPill(dbgIsoBadge, "系统调度", Theme.WellBg, Theme.Muted);
+                dbgIsoDetail.Text = BuildSimpleCoreSummary();
             } else {
                 bool warn = st != null && ((st.Errors > 0 && st.IsolatedProcesses == 0) || !st.FullyRestored || st.ExternalConflicts > 0);
-                heroIsoBtn.Content = "停止并还原";
-                heroIsoBtn.Background = Theme.Brush(Theme.EmeraldSoft);
-                heroIsoBtn.Foreground = Theme.Brush(Theme.Emerald);
-                heroIsoTitle.Text = "核心隔离 · " + (st != null ? st.State : "运行中");
-                heroIsoSub.Text = st != null && !string.IsNullOrEmpty(st.Detail) ? st.Detail : BuildSimpleCoreSummary();
-                heroIconBox.Background = Theme.Brush(warn ? Theme.AmberSoft : Theme.EmeraldSoft);
-                heroIconGlyph.Foreground = Theme.Brush(warn ? Theme.Amber : Theme.Emerald);
-                heroStageCard.BorderBrush = Theme.Brush(warn ? "#5B431B" : "#1B4E3F");
-
                 dbgIsoBtn.Content = "停止并还原";
                 dbgIsoBtn.Background = Theme.Brush(Theme.EmeraldSoft);
                 dbgIsoBtn.Foreground = Theme.Brush(Theme.Emerald);
@@ -486,53 +369,38 @@ namespace MateLite.UI {
             bool anySampleFail = false;
 
             foreach (var c in snap.Components) {
-                if (c.Running && (c.CpuSampleFailed || c.GpuSampleFailed)) anySampleFail = true;
-                if (c.Key != "game") {
+                if (c.Key == "mate_ui" || c.Key == "media_sdk" || c.Key == "vts" || c.Key == "face" || c.Key == "obs") {
+                    if (c.Running && (c.CpuSampleFailed || c.GpuSampleFailed)) anySampleFail = true;
                     if (!c.CpuSampleFailed && c.CpuPercent > maxCpu) { maxCpu = c.CpuPercent; topCpu = c; }
                     if (!c.GpuSampleFailed && c.Gpu3DPercent > max3D) { max3D = c.Gpu3DPercent; top3D = c; }
                 }
 
-                var g = new Grid { Margin = new Thickness(0, 4, 0, 4) };
-                double[] ws = { 2.0, 1.0, 1.8, 1.8, 0.9, 1.0 };
-                foreach (var w in ws) g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(w, GridUnitType.Star) });
+                var g = MetricGrid();
 
                 var nameEl = Theme.Text(c.Name, 14, c.Running ? Theme.Ink : Theme.Muted, true);
                 Grid.SetColumn(nameEl, 0); g.Children.Add(nameEl);
 
-                var stPill = Theme.Pill(c.Running ? "运行 ×" + c.ProcessCount : "未启动",
-                    c.Running ? Theme.EmeraldSoft : Theme.WellBg,
-                    c.Running ? Theme.Emerald : Theme.Subtle, 11.5);
-                stPill.HorizontalAlignment = HorizontalAlignment.Left;
+                var stPill = Theme.Text(c.Running ? "× " + c.ProcessCount : "未启动",
+                    13, c.Running ? Theme.Emerald : Theme.Subtle);
                 Grid.SetColumn(stPill, 1); g.Children.Add(stPill);
-
-                string cpuColor = c.CpuPercent >= 6 ? Theme.Rose : (c.CpuPercent >= 3 ? Theme.Amber : Theme.Cyan);
-                var cpuBar = Charts.InlineMeter(c.CpuSampleFailed ? -1 : c.CpuPercent, 15.0, "%", cpuColor, c.Running && c.Key != "game" && c.CpuSampleFailed);
-                cpuBar.Margin = new Thickness(0, 0, 14, 0);
-                Grid.SetColumn(cpuBar, 2); g.Children.Add(cpuBar);
-
-                string gpuColor = c.Gpu3DPercent >= 6 ? Theme.Rose : (c.Gpu3DPercent >= 3 ? Theme.Amber : Theme.Indigo);
-                var gpuBar = Charts.InlineMeter(c.Gpu3DPercent, c.Key == "game" ? 100.0 : 15.0, "%", gpuColor, c.Running && c.GpuSampleFailed);
-                gpuBar.Margin = new Thickness(0, 0, 14, 0);
-                Grid.SetColumn(gpuBar, 3); g.Children.Add(gpuBar);
-
-                var encTxt = Theme.Mono(BenchStorage.Fmt(c.GpuEncodePercent, "%"), 13, Theme.Muted);
-                encTxt.HorizontalAlignment = HorizontalAlignment.Right;
-                Grid.SetColumn(encTxt, 4); g.Children.Add(encTxt);
-
-                var memTxt = Theme.Mono(BenchStorage.Fmt(c.MemoryMB, " MB"), 13, Theme.Muted);
-                memTxt.HorizontalAlignment = HorizontalAlignment.Right;
-                Grid.SetColumn(memTxt, 5); g.Children.Add(memTxt);
-
+                double[] metrics = { c.CpuSampleFailed ? -1 : c.CpuPercent, c.GpuSampleFailed ? -1 : c.Gpu3DPercent,
+                    c.GpuCopyPercent, c.GpuComputePercent, c.GpuEncodePercent, c.GpuDecodePercent, c.MemoryMB };
+                for (int i = 0; i < metrics.Length; i++) {
+                    string color = metrics[i] < 0 ? Theme.Subtle : (i == 0 ? Theme.Cyan : (i == 1 ? Theme.Indigo : Theme.InkSoft));
+                    var value = Theme.Mono(BenchStorage.Fmt(metrics[i], i == 6 ? " MB" : "%"), 13, color);
+                    value.HorizontalAlignment = HorizontalAlignment.Right;
+                    Grid.SetColumn(value, i + 2);
+                    g.Children.Add(value);
+                }
                 breakdownRows.Children.Add(new Border {
                     Child = g,
-                    Background = Theme.Brush(Theme.WellBg),
                     BorderBrush = Theme.Brush(Theme.BorderSoft),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(10),
-                    Padding = new Thickness(14, 8, 14, 8),
-                    Margin = new Thickness(0, 0, 0, 6)
+                    BorderThickness = new Thickness(0, 1, 0, 0),
+                    Padding = new Thickness(0, 10, 0, 10)
                 });
             }
+            otherCpu.Text = "其余 CPU（含统计残差） " + BenchStorage.Fmt(snap.OtherCpu, "%") +
+                "    ·    横线表示缺测或未启动。各 GPU 引擎可并行工作。";
 
             if ((topCpu != null && maxCpu >= 0.5) || (top3D != null && max3D >= 0.5)) {
                 var hints = new List<string>();

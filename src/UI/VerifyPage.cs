@@ -15,12 +15,17 @@ namespace MateLite.UI {
 
         Button modeLiveBtn, modeGameBtn, startBtn;
         TextBox labelBox;
-        TextBlock progressText;
+        TextBlock progressText, preflightText, hotkeyText;
         Border progressBarFill;
         Grid progressBarGrid;
         ComboBox pickA, pickB;
         ContentControl chartHost;
-        bool gameMode = false;
+        bool gameMode = true;
+        internal bool GameModeSelected { get { return gameMode; } }
+        string autoLabel = "";
+        int checkRevision;
+        internal const int WarmupSeconds = 5;
+        internal Func<string, int, int> TestForegroundPid = null;
         CancellationTokenSource cts;
         public bool IsRunning { get { return cts != null; } }
         List<BenchSummary> history = new List<BenchSummary>();
@@ -29,11 +34,10 @@ namespace MateLite.UI {
         public VerifyPage(MainWindow owner) {
             host = owner;
             Build();
-            ReloadHistory();
         }
 
         void Build() {
-            var page = new StackPanel { Margin = new Thickness(26, 16, 26, 24) };
+            var page = new StackPanel { Margin = new Thickness(32, 12, 32, 24) };
 
             var top = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
             var openDir = Theme.ActionButton("打开报告目录", Theme.CardAltBg, Theme.InkSoft, () => {
@@ -44,8 +48,9 @@ namespace MateLite.UI {
             top.Children.Add(openDir);
 
             var titleBox = new StackPanel();
-            titleBox.Children.Add(Theme.Text("60 秒采样对比", 22, Theme.Ink, true));
-            titleBox.Children.Add(Theme.Text("时间加权采样 · 切出丢弃跨边界帧与负载 · 伴侣与 OBS 同口径对照", 12, Theme.Muted));
+            titleBox.Children.Add(Theme.Text("60 秒采样对比", 26, Theme.Ink, true));
+            hotkeyText = Theme.Text("", 13, Theme.Muted);
+            titleBox.Children.Add(hotkeyText);
             top.Children.Add(titleBox);
             page.Children.Add(top);
 
@@ -59,10 +64,15 @@ namespace MateLite.UI {
             modeLiveBtn = Theme.ActionButton("直播链路 60 秒（免游戏 / 可对比 OBS）", Theme.CyanSoft, Theme.Cyan, () => SetMode(false), 14, 7);
             modeLiveBtn.Margin = new Thickness(0, 0, 8, 0);
             modeGameBtn = Theme.ActionButton("游戏前台 60 秒（实战对比）", Theme.WellBg, Theme.Muted, () => SetMode(true), 14, 7);
-            modes.Children.Add(modeLiveBtn);
             modes.Children.Add(modeGameBtn);
+            modeGameBtn.Margin = new Thickness(0, 0, 8, 0);
+            modes.Children.Add(modeLiveBtn);
             modeRow.Children.Add(modes);
             ctrl.Children.Add(modeRow);
+
+            preflightText = Theme.Text("开始前检查 RTSS、推流或录制、素材和面捕进程", 13, Theme.Muted);
+            preflightText.Margin = new Thickness(0, 0, 0, 10);
+            ctrl.Children.Add(preflightText);
 
             var tagRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var tl = Theme.Text("本次备注：", 12.5, Theme.Muted);
@@ -76,7 +86,7 @@ namespace MateLite.UI {
                 BorderBrush = Theme.Brush(Theme.BorderHex),
                 Padding = new Thickness(10, 6, 10, 6),
                 FontSize = 13,
-                Text = "测试记录"
+                ToolTip = "自动填写本轮条件。手动输入会保留，清空后恢复自动填写。"
             };
             tagRow.Children.Add(labelBox);
             ctrl.Children.Add(tagRow);
@@ -89,7 +99,7 @@ namespace MateLite.UI {
             progressBarGrid.Children.Add(progressBarFill);
             ctrl.Children.Add(new Border { CornerRadius = new CornerRadius(3), Background = Theme.Brush(Theme.WellBg), Child = progressBarGrid });
 
-            progressText = Theme.Text("就绪：对比 OBS 时请分别单独运行 60 秒，固定相同分辨率、帧率、编码器与画布素材。", 12, Theme.Muted);
+            progressText = Theme.Text("", 13, Theme.Muted);
             ctrl.Children.Add(progressText);
             page.Children.Add(Theme.Card(ctrl, 20, 16));
 
@@ -119,6 +129,8 @@ namespace MateLite.UI {
             page.Children.Add(Theme.Card(comp, 20, 16));
 
             Root = Theme.DarkScroll(page);
+            UpdateHotkeyHint();
+            StyleMode();
         }
 
         public void PreviewComparison(BenchSummary a, BenchSummary b) {
@@ -134,35 +146,93 @@ namespace MateLite.UI {
         void SetMode(bool isGame) {
             if (cts != null) return;
             gameMode = isGame;
+            StyleMode();
+            RefreshPreflight();
+        }
+
+        void StyleMode() {
+            bool isGame = gameMode;
             modeLiveBtn.Background = Theme.Brush(!isGame ? Theme.CyanSoft : Theme.WellBg);
             modeLiveBtn.Foreground = Theme.Brush(!isGame ? Theme.Cyan : Theme.Muted);
             modeGameBtn.Background = Theme.Brush(isGame ? Theme.CyanSoft : Theme.WellBg);
             modeGameBtn.Foreground = Theme.Brush(isGame ? Theme.Cyan : Theme.Muted);
             progressText.Text = isGame
-                ? "游戏前台模式：切出游戏立即暂停并同时丢弃该时间片的负载与 RTSS 帧，切回后重置基线。"
-                : "直播链路模式：无需游戏或 RTSS，先建立差分基线，再连续时间加权采样 60 秒。";
+                ? "切回游戏后连续预热 5 秒。切出暂停，返回后重新预热。满载对照目标为整卡 75%–90%。"
+                : "无需游戏和 RTSS。预热 5 秒后连续采样 60 秒，不记录游戏帧时间。";
+        }
+
+        internal void UpdateHotkeyHint() {
+            hotkeyText.Text = host.BenchmarkHotkeyText + "   ·   预热 5 秒后采样，满 60 秒自动保存";
+        }
+
+        internal void ToggleFromHotkey() {
+            if (host.Config.DebugMode) ToggleRun();
+        }
+
+        internal string ManualLabel {
+            get { return labelBox.Text.Trim() == autoLabel ? "" : labelBox.Text.Trim(); }
+        }
+
+        internal void ShowCheck(BenchmarkCheck check) {
+            preflightText.Text = check.Text;
+            preflightText.Foreground = Theme.Brush(check.Warning ? Theme.Amber : Theme.Emerald);
+            if (ManualLabel == "") labelBox.Text = autoLabel = check.Label;
+        }
+
+        internal async void RefreshPreflight() {
+            if (IsRunning || !host.Config.DebugMode) return;
+            int revision = ++checkRevision;
+            string game = host.Config.GameProcess;
+            bool live = host.Config.UseLive2D;
+            bool foreground = gameMode;
+            try {
+                var check = await CheckOnce(game, live, foreground);
+                if (revision == checkRevision && !IsRunning && host.Config.DebugMode &&
+                    game == host.Config.GameProcess && live == host.Config.UseLive2D) ShowCheck(check);
+            } catch {
+                if (revision == checkRevision) preflightText.Text = "开测检查暂不可用，开始时会重试。";
+            }
+        }
+
+        async Task<BenchmarkCheck> CheckOnce(string game, bool live, bool foreground) {
+            var log = await host.ReadPipelineAsync(game, live).ConfigureAwait(false);
+            return await Task.Run(() => BenchmarkCheck.Inspect(game, foreground, live, log, null, false)).ConfigureAwait(false);
         }
 
         async void ToggleRun() {
             if (cts != null) {
+                if (cts.IsCancellationRequested) return;
                 cts.Cancel();
                 startBtn.IsEnabled = false;
                 progressText.Text = "正在停止并保存已采集数据…";
                 return;
             }
+            if (!host.Config.DebugMode) return;
+            if (host.Home.Capture.Busy) {
+                host.ShowToast("正在检查捕获", "检查完成后再开始评测，避免窗口切换影响采样。", true);
+                return;
+            }
+            checkRevision++;
             cts = new CancellationTokenSource();
+            var token = cts.Token;
             startBtn.Content = "停止采样";
             startBtn.Background = Theme.Brush(Theme.AmberSoft);
             startBtn.Foreground = Theme.Brush(Theme.Amber);
             modeLiveBtn.IsEnabled = modeGameBtn.IsEnabled = false;
+            labelBox.IsReadOnly = true;
+            progressText.Text = "检查本次采样条件…";
             SetProgress(0);
 
-            string label = labelBox.Text.Trim();
+            string label = ManualLabel;
             string gameProc = host.Config.GameProcess;
             bool includeLive2D = host.Config.UseLive2D;
 
             try {
-                var summary = await Task.Run(() => RunBenchmarkLoop(gameMode, gameProc, includeLive2D, label, cts.Token));
+                var check = await CheckOnce(gameProc, includeLive2D, gameMode);
+                if (token.IsCancellationRequested) { progressText.Text = "已停止，未开始采样。"; return; }
+                ShowCheck(check);
+                if (check.Warning) host.ShowToast("请核对本轮条件", check.Text, true);
+                var summary = await Task.Run(() => RunBenchmarkLoop(gameMode, gameProc, includeLive2D, label, token));
                 if (summary != null && summary.Samples >= 3) {
                     BenchStorage.Save(summary);
                     ReloadHistory();
@@ -171,7 +241,8 @@ namespace MateLite.UI {
                         string.Format("{0:F1} 秒 [{1}] · CPU 覆盖 {2:F0}% · 3D 覆盖 {3:F0}%",
                             summary.DurationSeconds, summary.StreamApp, summary.CpuCoverage * 100, summary.GpuCoverage * 100),
                         summary.CancelledByUser || summary.EarlyStopped);
-                    progressText.Text = string.Format("已完成 {0}（{1:F1} 秒 / {2} 点），下方对比图已更新。", summary.Id, summary.DurationSeconds, summary.Samples);
+                    progressText.Text = summary.GameRestarted ? "游戏进程已更换，本轮提前结束。请重新开始采样。"
+                        : string.Format("已保存 {0}（{1:F1} 秒 / {2} 点），下方对比图已更新。", summary.Id, summary.DurationSeconds, summary.Samples);
                 } else {
                     SetProgress(0);
                     progressText.Text = "已取消（有效样本不足 3 个，未保存）。";
@@ -181,6 +252,7 @@ namespace MateLite.UI {
             } finally {
                 cts.Dispose();
                 cts = null;
+                labelBox.IsReadOnly = false;
                 startBtn.Content = "开始 60 秒采样";
                 startBtn.Background = Theme.Grad("#38BDF8", "#60A5FA", 15);
                 startBtn.Foreground = Theme.Brush(Theme.CyanInk);
@@ -188,18 +260,55 @@ namespace MateLite.UI {
             }
         }
 
-        sealed class WeightedSample {
+        internal sealed class WeightedSample {
             public double WeightSec;
             public TelemetrySnapshot Snap;
             public bool IsolationEffectivelyActive;
+        }
+
+        // UI work must never block the foreground sampler or change a slice's timing.
+        void PostProgress(Action update) {
+            host.Dispatcher.BeginInvoke(new Action(() => {
+                if (cts != null && !cts.IsCancellationRequested) update();
+            }));
+        }
+
+        // A fresh five seconds are required on each return. A separate cursor keeps
+        // warm-up frames, discontinuities and reset counts out of the actual report.
+        bool Warmup(bool foreground, string game, int session, int pid, CancellationToken token, out bool? frames) {
+            frames = null;
+            var elapsed = Stopwatch.StartNew();
+            int lastCountdown = 0, drop = 0, nextProbeMs = 250;
+            var before = new List<double>();
+            using (var probe = new OptionalRtssReader(pid)) {
+                if (foreground) probe.PollInto(null, ref drop);
+                while (elapsed.Elapsed.TotalSeconds < WarmupSeconds) {
+                    int current;
+                    if (token.IsCancellationRequested || (foreground &&
+                        (!TryGetForegroundGamePid(game, session, out current) || current != pid))) return false;
+                    int left = WarmupSeconds - (int)elapsed.Elapsed.TotalSeconds;
+                    if (left != lastCountdown && left > 0) {
+                        lastCountdown = left;
+                        PostProgress(() => progressText.Text = "正在预热 · 还剩 " + left + " 秒，本段不计入报告");
+                    }
+                    if (foreground && before.Count == 0 && elapsed.ElapsedMilliseconds >= nextProbeMs) {
+                        probe.PollInto(before, ref drop);
+                        nextProbeMs += 250;
+                    }
+                    if (token.WaitHandle.WaitOne(50)) return false;
+                }
+                if (foreground) frames = before.Count > 0;
+                return true;
+            }
         }
 
         /// <summary>
         /// Slice-transactional foreground state machine (fixes 高-11, 中-12, 中-13, 中-14, 低-01):
         /// RTSS frames are buffered per slice and ONLY committed alongside accepted resource samples.
         /// </summary>
-        BenchSummary RunBenchmarkLoop(bool needGameFg, string gameProc, bool live2d, string label, CancellationToken token) {
-            int mySession = Process.GetCurrentProcess().SessionId;
+        async Task<BenchSummary> RunBenchmarkLoop(bool needGameFg, string gameProc, bool live2d, string label, CancellationToken token) {
+            int mySession;
+            using (var self = Process.GetCurrentProcess()) mySession = self.SessionId;
             using (var meter = new TelemetryEngine())
             using (var rtss = new OptionalRtssReader(0)) {
                 var samples = new List<WeightedSample>();
@@ -208,7 +317,11 @@ namespace MateLite.UI {
                 double validSec = 0;
                 bool baselineReady = false;
                 int lockedGamePid = 0;
+                bool gameRestarted = false;
                 bool isoStartedAny = host.IsIsolationRunning;
+                PipelineSnapshot pipelineStart = null;
+                BenchmarkCheck check = null;
+                bool waiting = false;
 
                 while (!token.IsCancellationRequested && validSec < 60.0) {
                     int fgPid = 0;
@@ -220,18 +333,23 @@ namespace MateLite.UI {
                             rtss.ResetCursor();
                             baselineReady = false;
                         }
-                        host.Dispatcher.BeginInvoke(new Action(() => {
-                            progressText.Text = "等待切回游戏窗口（已暂停计时，切回后自动重置基线）…";
-                        }));
-                        Thread.Sleep(200);
+                        if (!waiting) PostProgress(() => progressText.Text = "等待目标游戏进入前台，随后预热 5 秒…");
+                        waiting = true;
+                        token.WaitHandle.WaitOne(150);
                         continue;
                     }
+                    waiting = false;
 
                     // 高-11: Lock to single game PID once first foreground instance is observed; if PID changes, reset cleanly
                     if (needGameFg) {
                         if (lockedGamePid == 0) lockedGamePid = fgPid;
                         else if (fgPid != lockedGamePid) {
-                            // Different same-name instance took foreground -> discard and re-baseline cleanly
+                            // Never combine committed slices from different game processes.
+                            if (samples.Count > 0) {
+                                if (samples.Count < 3) throw new InvalidOperationException("游戏进程已更换，样本不足，请重新开始采样。");
+                                gameRestarted = true;
+                                break;
+                            }
                             lockedGamePid = fgPid;
                             meter.ResetBaselines();
                             rtss.SetTargetPid(fgPid);
@@ -242,34 +360,29 @@ namespace MateLite.UI {
 
                     if (!baselineReady) {
                         meter.ResetBaselines();
-                        meter.Sample(gameProc, live2d);
+                        var warm = meter.Sample(gameProc, live2d, fgPid);
                         rtss.ResetCursor();
-                        int dummyDrop = 0;
-                        if (needGameFg) rtss.PollInto(null, ref dummyDrop);
-                        host.Dispatcher.BeginInvoke(new Action(() => {
-                            progressText.Text = "正在建立稳态采样基线…";
-                        }));
-                        // H-R11: Monitor foreground every 50ms during baseline stabilization instead of blind Sleep(1000)
-                        bool stayedWarm = true;
-                        for (int w = 0; w < 20 && !token.IsCancellationRequested; w++) {
-                            int checkPid;
-                            if (needGameFg && (!TryGetForegroundGamePid(gameProc, mySession, out checkPid) || checkPid != fgPid)) {
-                                stayedWarm = false;
-                                break;
-                            }
-                            Thread.Sleep(50);
+                        bool? framesReady;
+                        if (!Warmup(needGameFg, gameProc, mySession, fgPid, token, out framesReady)) continue;
+                        // Never reuse an entry-page estimate as the actual start snapshot.
+                        if (samples.Count == 0) {
+                            pipelineStart = await host.ReadPipelineAsync(gameProc, live2d);
+                            check = BenchmarkCheck.Inspect(gameProc, needGameFg, live2d, pipelineStart, framesReady,
+                                warm.StreamApp == "OBS");
+                            var checkedNow = check;
+                            PostProgress(() => ShowCheck(checkedNow));
                         }
-                        if (!stayedWarm || token.IsCancellationRequested) {
-                            meter.ResetBaselines();
-                            rtss.ResetCursor();
-                            continue;
-                        }
+                        int checkPid;
+                        if (token.IsCancellationRequested || (needGameFg &&
+                            (!TryGetForegroundGamePid(gameProc, mySession, out checkPid) || checkPid != fgPid))) continue;
                         // 中-11: Re-establish CPU/GPU baseline AND advance RTSS cursor AFTER warmup completes so warmup never leaks into slice 1!
                         meter.ResetBaselines();
-                        meter.Sample(gameProc, live2d);
+                        meter.Sample(gameProc, live2d, fgPid);
                         rtss.ResetCursor();
                         int postWarmDrop = 0;
                         if (needGameFg) rtss.PollInto(null, ref postWarmDrop);
+                        if (needGameFg && (!TryGetForegroundGamePid(gameProc, mySession, out checkPid) || checkPid != fgPid)) continue;
+                        PostProgress(() => progressText.Text = "预热结束，正在采样…");
                         baselineReady = true;
                         continue;
                     }
@@ -301,7 +414,7 @@ namespace MateLite.UI {
 
                     // Final tail poll right before post-foreground check so trailing frames are never missed (高-11)
                     if (needGameFg) rtss.PollInto(sliceFrames, ref sliceDropped);
-                    var snap = meter.Sample(gameProc, live2d);
+                    var snap = meter.Sample(gameProc, live2d, fgPid);
 
                     int postPid;
                     if (needGameFg && (!TryGetForegroundGamePid(gameProc, mySession, out postPid) || postPid != fgPid)) {
@@ -337,11 +450,12 @@ namespace MateLite.UI {
 
                     double curSec = validSec;
                     int frames = committedFrames.Count;
-                    host.Dispatcher.BeginInvoke(new Action(() => {
+                    int sampleCount = samples.Count;
+                    PostProgress(() => {
                         SetProgress(curSec / 60.0);
                         progressText.Text = string.Format("采集中… {0:F0} / 60 秒（{1} 个有效点{2}）",
-                            Math.Min(60, curSec), samples.Count, frames > 0 ? " · RTSS " + frames + " 帧" : "");
-                    }));
+                            Math.Min(60, curSec), sampleCount, frames > 0 ? " · RTSS " + frames + " 帧" : "");
+                    });
                 }
 
                 if (samples.Count < 3) return null;
@@ -350,7 +464,7 @@ namespace MateLite.UI {
                     .OrderByDescending(g => g.Sum(x => x.WeightSec)).First().Key;
                 bool hadMixed = samples.Any(x => x.Snap.StreamApp == "伴侣 + OBS");
                 // H-R10: Detect sequential streaming app switch or mid-run exit!
-                bool hadSwitch = samples.Select(x => x.Snap.StreamApp).Distinct().Count() > 1;
+                bool hadSwitch = StreamChanged(samples);
                 double streamPresentSec = samples.Where(x => x.Snap.StreamApp == "伴侣" || x.Snap.StreamApp == "OBS").Sum(x => x.WeightSec);
                 string adapter = samples.Select(x => x.Snap.GpuAdapterLuid).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
 
@@ -358,23 +472,30 @@ namespace MateLite.UI {
                 double validGpuSec = samples.Where(x => x.Snap.Pipeline3DComplete).Sum(x => x.WeightSec);
                 double activeIsoSec = samples.Where(x => x.IsolationEffectivelyActive).Sum(x => x.WeightSec);
                 bool cancelled = token.IsCancellationRequested;
+                bool companionOnly = streamApp == "伴侣" && !hadMixed && !hadSwitch;
+                var pipelineEnd = companionOnly && !gameRestarted ? await host.ReadPipelineAsync(gameProc, live2d) : null;
+                bool adapterChanged = samples.Any(x => !string.IsNullOrEmpty(x.Snap.GpuAdapterLuid) &&
+                    !string.Equals(adapter, x.Snap.GpuAdapterLuid, StringComparison.OrdinalIgnoreCase));
 
                 var s = new BenchSummary {
                     Id = DateTime.Now.ToString("yyyyMMdd-HHmmss"),
                     Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                     Mode = needGameFg ? "游戏前台 60 秒" : "直播链路 60 秒",
-                    Label = label,
-                    Game = needGameFg ? gameProc : "无游戏",
+                    Label = string.IsNullOrWhiteSpace(label) ? check.Label : label,
+                    Preflight = check.Text,
+                    Game = needGameFg || samples.Any(x => x.Snap.Components.Any(c => c.Key == "game" && c.Running)) ? gameProc : "无游戏",
                     Live2DEnabled = live2d,
                     StreamApp = streamApp,
                     HadMixedApps = hadMixed,
                     HadStreamAppSwitch = hadSwitch,
+                    GameRestarted = gameRestarted,
+                    GpuAdapterChanged = adapterChanged,
                     StreamAppPresentRatio = validSec > 0 ? streamPresentSec / validSec : 0,
                     GpuAdapterLuid = adapter,
                     IsolationOn = isoStartedAny,
                     IsolationActiveRatio = validSec > 0 ? activeIsoSec / validSec : 0,
                     CancelledByUser = cancelled,
-                    EarlyStopped = cancelled || validSec < 59.5,
+                    EarlyStopped = gameRestarted || cancelled || validSec < 59.999,
                     DurationSeconds = validSec,
                     Samples = samples.Count,
                     CpuCoverage = validSec > 0 ? validCpuSec / validSec : 0,
@@ -414,16 +535,91 @@ namespace MateLite.UI {
                         s.StallsOver33Ms = ordered.Count(x => x > 33.33);
                     }
                 }
+                if (companionOnly) {
+                    int measuredPid = samples[0].Snap.MediaServerPid;
+                    s.PipelineStart = MatchLog(pipelineStart, measuredPid, out s.PipelineStartIssue);
+                    s.PipelineEnd = MatchLog(pipelineEnd, measuredPid, out s.PipelineEndIssue);
+                    if ((IsCurrent(pipelineStart) && s.PipelineStart == null) || (IsCurrent(pipelineEnd) && s.PipelineEnd == null))
+                        s.HadStreamAppSwitch = true;
+                    if (gameRestarted) s.PipelineEndIssue = "游戏进程已更换";
+                } else if (streamApp == "伴侣") {
+                    s.PipelineStartIssue = s.PipelineEndIssue = "直播程序混跑、切换或重启";
+                }
+                if (s.PipelineStart != null && s.PipelineEnd != null && s.PipelineStart.SessionPid != s.PipelineEnd.SessionPid)
+                    s.HadStreamAppSwitch = true;
+                PopulateAttribution(s, samples);
                 return s;
+            }
+        }
+
+        static bool IsCurrent(PipelineSnapshot snapshot) {
+            return snapshot != null && snapshot.HasLog && !snapshot.IsHistorical && !snapshot.IsCatchingUp;
+        }
+
+        internal static PipelineSnapshot MatchLog(PipelineSnapshot snapshot, int serverPid, out string reason) {
+            reason = "";
+            if (!IsCurrent(snapshot)) {
+                reason = snapshot == null ? "日志读取不可用" : snapshot.StatusText;
+                return null;
+            }
+            if (serverPid > 0 && snapshot.SessionPid != serverPid) {
+                reason = "日志与本轮 MediaSDK 进程不匹配";
+                return null;
+            }
+            return LiveLog(snapshot);
+        }
+
+        internal static PipelineSnapshot LiveLog(PipelineSnapshot snapshot) {
+            if (!IsCurrent(snapshot)) return null;
+            if (snapshot.Camera != null && !snapshot.Camera.IsCurrentSession) snapshot.Camera = null;
+            return snapshot;
+        }
+
+        internal static bool StreamChanged(List<WeightedSample> samples) {
+            return samples.Select(x => new { x.Snap.StreamApp, x.Snap.MediaServerPid, x.Snap.ObsPid })
+                .Distinct().Skip(1).Any();
+        }
+
+        internal static void PopulateAttribution(BenchSummary s, List<WeightedSample> samples) {
+            s.CpuLogicalProcessors = Environment.ProcessorCount;
+            s.GameCpu = WeightedCompAvg(samples, "game", c => c.CpuSampleFailed ? -1 : c.CpuPercent);
+            s.Game3D = WeightedCompAvg(samples, "game", c => c.GpuSampleFailed ? -1 : c.Gpu3DPercent);
+            s.DwmCpu = WeightedCompAvg(samples, "dwm", c => c.CpuSampleFailed ? -1 : c.CpuPercent);
+            s.Dwm3D = WeightedCompAvg(samples, "dwm", c => c.GpuSampleFailed ? -1 : c.Gpu3DPercent);
+            s.AudioDgCpu = WeightedCompAvg(samples, "audiodg", c => c.CpuSampleFailed ? -1 : c.CpuPercent);
+            s.SystemProcessCpu = WeightedCompAvg(samples, "system", c => c.CpuSampleFailed ? -1 : c.CpuPercent);
+            s.RtssCpu = WeightedCompAvg(samples, "rtss", c => c.CpuSampleFailed ? -1 : c.CpuPercent);
+            s.ToolCpu = WeightedAvg(samples, x => x.Snap.ToolCpu);
+            s.OtherCpu = WeightedAvg(samples, x => x.Snap.OtherCpu);
+            if (s.DurationSeconds > 0) {
+                s.GameCpuCoverage = samples.Where(x => x.Snap.Components.Any(c => c.Key == "game" &&
+                    !c.CpuSampleFailed && c.CpuPercent >= 0)).Sum(x => x.WeightSec) / s.DurationSeconds;
+                s.OtherCpuCoverage = samples.Where(x => x.Snap.OtherCpu >= 0).Sum(x => x.WeightSec) / s.DurationSeconds;
+                s.NvmlGpuCoverage = samples.Where(x => x.Snap.NvmlGpuActive >= 0).Sum(x => x.WeightSec) / s.DurationSeconds;
+            }
+            // All game threads combined. This can exceed the wall-clock frame time.
+            s.GameCpuMsPerFrame = BenchStorage.GameCpuPerFrame(s);
+            foreach (var key in samples.SelectMany(x => x.Snap.Components).Where(c => c.Running).Select(c => c.Key).Distinct()) {
+                s.EngineLoads[key] = new EngineMetrics {
+                    Gpu3DPercent = WeightedCompAvg(samples, key, c => c.GpuSampleFailed ? -1 : c.Gpu3DPercent),
+                    GpuCopyPercent = WeightedCompAvg(samples, key, c => c.GpuCopyPercent),
+                    GpuComputePercent = WeightedCompAvg(samples, key, c => c.GpuComputePercent),
+                    GpuEncodePercent = WeightedCompAvg(samples, key, c => c.GpuEncodePercent),
+                    GpuDecodePercent = WeightedCompAvg(samples, key, c => c.GpuDecodePercent)
+                };
             }
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
 
-        static bool TryGetForegroundGamePid(string procName, int sessionId, out int pid) {
+        bool TryGetForegroundGamePid(string procName, int sessionId, out int pid) {
             pid = 0;
             if (string.IsNullOrWhiteSpace(procName)) return false;
+            if (TestForegroundPid != null && AppPaths.IsIsolatedRoot) {
+                pid = TestForegroundPid(procName, sessionId);
+                return pid > 0;
+            }
             int fgPid; GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
             if (fgPid <= 0) return false;
             try {

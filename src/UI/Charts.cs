@@ -193,11 +193,11 @@ namespace MateLite.UI {
             const int MaxTiles = 32;
             var groups = topo.CoreGroups.Take(MaxTiles).ToList();
             foreach (var g in groups) {
-                bool isIso = g.IsIsolated;
+                bool isIso = effectivelyActive && g.IsIsolated;
                 string bg = isIso ? (effectivelyActive ? Theme.IndigoSoft : "#181B30") : (effectivelyActive ? Theme.EmeraldSoft : "#111C24");
                 string bd = isIso ? (effectivelyActive ? Theme.Indigo : "#333A63") : (effectivelyActive ? Theme.Emerald : "#1F3642");
                 string fg = isIso ? (effectivelyActive ? Theme.Indigo : "#A5B4FC") : (effectivelyActive ? Theme.Emerald : Theme.InkSoft);
-                string role = isIso ? (topo.IsHybrid ? "E-隔离" : "隔离区") : (topo.IsHybrid ? "P-优先" : "优先核");
+                string role = isIso ? (topo.IsHybrid ? "E-隔离" : "隔离区") : "系统";
 
                 var st = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
                 st.Children.Add(Theme.Mono("C" + g.CoreIndex, 11.5, fg, true));
@@ -212,7 +212,7 @@ namespace MateLite.UI {
                     Child = st,
                     ToolTip = isIso
                         ? string.Format("物理核 C{0}（组 {1} · 逻辑核 {2}）：后台软隔离区", g.CoreIndex, g.ProcessorGroup, lidList)
-                        : string.Format("物理核 C{0}（组 {1} · 逻辑核 {2}）：常规优先核", g.CoreIndex, g.ProcessorGroup, lidList)
+                        : string.Format("物理核 C{0}（组 {1} · 逻辑核 {2}）：系统调度", g.CoreIndex, g.ProcessorGroup, lidList)
                 });
             }
             if (topo.CoreGroups.Count > MaxTiles) {
@@ -256,7 +256,7 @@ namespace MateLite.UI {
 
         /// <summary>
         /// Honest grouped comparison chart (fixes 中-13 & 低-04):
-        /// - Suppresses green/red improvement/regression badges whenever condition parity warnings exist.
+        /// - One pair is observational, even when the recorded conditions match.
         /// - Displays VTS & Face separately (never summing a missing partner as 0).
         /// - Renders 0% and missing values cleanly without fake 2% bars.
         /// </summary>
@@ -268,13 +268,13 @@ namespace MateLite.UI {
             }
 
             var warnings = BenchStorage.CheckParityWarnings(a, b);
-            bool allowVerdict = warnings.Count == 0;
-            if (!allowVerdict) {
+            root.Children.Add(Theme.Text("单对记录仅供观测，请结合多轮满载 A/B 复测判断。", 13, Theme.Muted));
+            if (warnings.Count > 0) {
                 var warnBox = new Border {
                     Background = Theme.Brush(Theme.AmberSoft), BorderBrush = Theme.Brush(Theme.Amber),
                     BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8),
                     Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 0, 0, 12),
-                    Child = Theme.Text("条件不一致（仅列观测差值，已禁用改善/变差判定）：" + string.Join("；", warnings), 11.5, Theme.Amber, true)
+                    Child = Theme.Text("测试条件提示  " + string.Join(" · ", warnings), 13, Theme.Amber, true)
                 };
                 root.Children.Add(warnBox);
             }
@@ -286,24 +286,34 @@ namespace MateLite.UI {
             leg.Children.Add(lb);
             root.Children.Add(leg);
 
-            var rows = new List<Tuple<string, double, double, string, bool>> {
-                Tuple.Create("直播链路合计 CPU", a.StreamCpuTotal, b.StreamCpuTotal, "%", false),
-                Tuple.Create("直播链路合计 3D", a.Stream3DTotal, b.Stream3DTotal, "%", false),
-                Tuple.Create("采集合成 3D", a.MediaSdk3D, b.MediaSdk3D, "%", false),
-                Tuple.Create("伴侣界面 CPU", a.MateUiCpu, b.MateUiCpu, "%", false),
-                Tuple.Create("OBS CPU", a.ObsCpu, b.ObsCpu, "%", false),
-                Tuple.Create("OBS 3D", a.Obs3D, b.Obs3D, "%", false),
-                Tuple.Create("VTS CPU", a.VtsCpu, b.VtsCpu, "%", false),
-                Tuple.Create("面捕 CPU", a.FaceCpu, b.FaceCpu, "%", false),
-                Tuple.Create("VTS 3D", a.Vts3D, b.Vts3D, "%", false),
-                Tuple.Create("面捕 3D", a.Face3D, b.Face3D, "%", false),
-                Tuple.Create("系统总 CPU", a.SystemCpu, b.SystemCpu, "%", false),
-                Tuple.Create("整卡 GPU 活跃率", a.NvmlGpuActive, b.NvmlGpuActive, "%", false)
+            var rows = new List<Tuple<string, double, double, string>> {
+                Tuple.Create("直播链路合计 CPU", a.StreamCpuTotal, b.StreamCpuTotal, "%"),
+                Tuple.Create("直播链路合计 3D", a.Stream3DTotal, b.Stream3DTotal, "%"),
+                Tuple.Create("采集合成 3D", a.MediaSdk3D, b.MediaSdk3D, "%"),
+                Tuple.Create("伴侣界面 CPU", a.MateUiCpu, b.MateUiCpu, "%"),
+                Tuple.Create("OBS CPU", a.ObsCpu, b.ObsCpu, "%"),
+                Tuple.Create("OBS 3D", a.Obs3D, b.Obs3D, "%"),
+                Tuple.Create("VTS CPU", a.VtsCpu, b.VtsCpu, "%"),
+                Tuple.Create("面捕 CPU", a.FaceCpu, b.FaceCpu, "%"),
+                Tuple.Create("VTS 3D", a.Vts3D, b.Vts3D, "%"),
+                Tuple.Create("面捕 3D", a.Face3D, b.Face3D, "%"),
+                Tuple.Create("系统总 CPU", a.SystemCpu, b.SystemCpu, "%"),
+                Tuple.Create("游戏 CPU", a.GameCpu, b.GameCpu, "%"),
+                Tuple.Create("游戏每帧累计 CPU", a.GameCpuMsPerFrame, b.GameCpuMsPerFrame, " ms"),
+                Tuple.Create("游戏 3D", a.Game3D, b.Game3D, "%"),
+                Tuple.Create("DWM CPU", a.DwmCpu, b.DwmCpu, "%"),
+                Tuple.Create("DWM 3D", a.Dwm3D, b.Dwm3D, "%"),
+                Tuple.Create("系统音频 CPU", a.AudioDgCpu, b.AudioDgCpu, "%"),
+                Tuple.Create("System 进程 CPU", a.SystemProcessCpu, b.SystemProcessCpu, "%"),
+                Tuple.Create("RTSS CPU", a.RtssCpu, b.RtssCpu, "%"),
+                Tuple.Create("轻跑 CPU", a.ToolCpu, b.ToolCpu, "%"),
+                Tuple.Create("其余 CPU", a.OtherCpu, b.OtherCpu, "%"),
+                Tuple.Create("整卡 GPU 活跃率", a.NvmlGpuActive, b.NvmlGpuActive, "%")
             };
             if (a.AvgFps > 0 && b.AvgFps > 0) {
-                rows.Add(Tuple.Create("游戏平均帧率", a.AvgFps, b.AvgFps, " FPS", true));
-                rows.Add(Tuple.Create("游戏 1% Low", a.Low1Fps, b.Low1Fps, " FPS", true));
-                rows.Add(Tuple.Create("P99 帧时间", a.P99FrameMs, b.P99FrameMs, " ms", false));
+                rows.Add(Tuple.Create("游戏平均帧率", a.AvgFps, b.AvgFps, " FPS"));
+                rows.Add(Tuple.Create("游戏 1% Low", a.Low1Fps, b.Low1Fps, " FPS"));
+                rows.Add(Tuple.Create("P99 帧时间", a.P99FrameMs, b.P99FrameMs, " ms"));
             }
 
             foreach (var r in rows) {
@@ -311,8 +321,6 @@ namespace MateLite.UI {
                 double max = Math.Max(1.0, Math.Max(Math.Max(0, r.Item2), Math.Max(0, r.Item3)) * 1.15);
                 bool hasDiff = r.Item2 >= 0 && r.Item3 >= 0;
                 double diff = hasDiff ? (r.Item3 - r.Item2) : 0;
-                bool meaningful = allowVerdict && hasDiff && Math.Abs(diff) >= (r.Item4 == "%" ? 0.3 : 1.0);
-                bool improved = r.Item5 ? diff > 0 : diff < 0;
 
                 var rowGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
                 rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
@@ -325,16 +333,14 @@ namespace MateLite.UI {
 
                 var bars = new StackPanel { Margin = new Thickness(8, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
                 bars.Children.Add(SingleBar(r.Item2, max, "#475569", BenchStorage.Fmt(r.Item2, r.Item4)));
-                var barB = SingleBar(r.Item3, max, meaningful ? (improved ? Theme.Emerald : Theme.Rose) : Theme.Cyan, BenchStorage.Fmt(r.Item3, r.Item4));
+                var barB = SingleBar(r.Item3, max, Theme.Cyan, BenchStorage.Fmt(r.Item3, r.Item4));
                 barB.Margin = new Thickness(0, 4, 0, 0);
                 bars.Children.Add(barB);
                 Grid.SetColumn(bars, 1);
                 rowGrid.Children.Add(bars);
 
                 string deltaStr = hasDiff ? diff.ToString("+0.00;-0.00;0.00") + (r.Item4 == "%" ? " pp" : r.Item4) : "缺测";
-                string pBg = meaningful ? (improved ? Theme.EmeraldSoft : Theme.RoseSoft) : Theme.WellBg;
-                string pFg = meaningful ? (improved ? Theme.Emerald : Theme.Rose) : Theme.Muted;
-                var badge = Theme.Pill(deltaStr, pBg, pFg, 11.5);
+                var badge = Theme.Pill(deltaStr, Theme.WellBg, Theme.InkSoft, 12);
                 badge.HorizontalAlignment = HorizontalAlignment.Right;
                 Grid.SetColumn(badge, 2);
                 rowGrid.Children.Add(badge);

@@ -19,6 +19,15 @@ namespace MateLite.Core {
         public int LogicalProcessors;
         public int ProcessorGroupCount = 1;
         public bool IsHybrid;
+        public int LastLevelCacheDomains;
+        // LLC domains are a conservative eligibility hint, not a CCD count.
+        public bool SupportsLive2DExperiment {
+            get {
+                return IsolatedCpuSetIds.Length > 0 && (IsHybrid ||
+                    (BrandName.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     LastLevelCacheDomains > 1 && PhysicalCores > 8));
+            }
+        }
         public List<CpuCoreGroup> CoreGroups = new List<CpuCoreGroup>();
         public int[] IsolatedLogicalIds = new int[0];
         public uint[] IsolatedCpuSetIds = new uint[0];
@@ -93,7 +102,7 @@ namespace MateLite.Core {
                         foreach (int lid in c.LogicalIds) isoPairs.Add(Tuple.Create(c.ProcessorGroup, lid));
                     }
                 }
-                info.StrategySummary = string.Format("混合大小核架构（{0}C/{1}T）· 软隔离后台至 {2} 颗效能核（E-Core）",
+                info.StrategySummary = string.Format("{0} 核 {1} 线程 · 实验范围为 {2} 颗效能核",
                     info.PhysicalCores, info.LogicalProcessors, eCores);
             } else {
                 int bgCoreCount = cores.Count >= 12 ? 3 : (cores.Count >= 6 ? 2 : 1);
@@ -102,15 +111,15 @@ namespace MateLite.Core {
                     cores[i].IsIsolated = true;
                     foreach (int lid in cores[i].LogicalIds) isoPairs.Add(Tuple.Create(cores[i].ProcessorGroup, lid));
                 }
-                info.StrategySummary = string.Format("全大核 {0}C/{1}T · 软隔离后台至末 {2} 物理核，减少前 {3} 核争抢",
-                    info.PhysicalCores, info.LogicalProcessors, cores.Count - startIdx, startIdx);
+                info.StrategySummary = string.Format("{0} 核 {1} 线程 · 实验范围为末 {2} 颗物理核",
+                    info.PhysicalCores, info.LogicalProcessors, cores.Count - startIdx);
             }
 
             info.IsolatedLogicalIds = cores.Where(c => c.IsIsolated)
                 .SelectMany(c => c.LogicalIds.Select(l => c.ProcessorGroup * 64 + l))
                 .Distinct().OrderBy(x => x).ToArray();
 
-            info.IsolatedCpuSetIds = MapPairsToCpuSetIds(isoPairs);
+            info.IsolatedCpuSetIds = MapPairsToCpuSetIds(isoPairs, out info.LastLevelCacheDomains);
             info.IsolatedRangeLabel = FormatCoreIdRanges(info.IsolatedLogicalIds);
             return info;
         }
@@ -182,8 +191,10 @@ namespace MateLite.Core {
             return result;
         }
 
-        static uint[] MapPairsToCpuSetIds(HashSet<Tuple<ushort, int>> pairs) {
+        static uint[] MapPairsToCpuSetIds(HashSet<Tuple<ushort, int>> pairs, out int cacheCount) {
             var ids = new List<uint>();
+            var caches = new HashSet<Tuple<ushort, byte>>();
+            cacheCount = 0;
             try {
                 uint len;
                 GetSystemCpuSetInformation(IntPtr.Zero, 0, out len, IntPtr.Zero, 0);
@@ -196,9 +207,13 @@ namespace MateLite.Core {
                         IntPtr ptr = new IntPtr(buf.ToInt64() + offset);
                         var head = (SYSTEM_CPU_SET_INFORMATION_HEAD)Marshal.PtrToStructure(ptr, typeof(SYSTEM_CPU_SET_INFORMATION_HEAD));
                         if (head.Size == 0) break;
-                        if (head.Type == 0 && pairs.Contains(Tuple.Create(head.Group, (int)head.LogicalProcessorIndex))) ids.Add(head.Id);
+                        if (head.Type == 0) {
+                            caches.Add(Tuple.Create(head.Group, head.LastLevelCacheIndex));
+                            if (pairs.Contains(Tuple.Create(head.Group, (int)head.LogicalProcessorIndex))) ids.Add(head.Id);
+                        }
                         offset += head.Size;
                     }
+                    if (offset == len) cacheCount = caches.Count;
                 } finally { Marshal.FreeHGlobal(buf); }
             } catch { }
             return ids.ToArray();

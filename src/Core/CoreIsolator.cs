@@ -18,13 +18,38 @@ namespace MateLite.Core {
     public sealed class IsolationPolicy {
         public string GameProcess = "";
         public bool AlwaysActive = false;
-        public bool IsolateMateUi = true;
-        public bool IsolateLive2D = true;
-        public bool CapElectronCpu = true;
+        public bool IsolateMateUi = false;
+        public bool IsolateLive2D = false;
+        public bool CapElectronCpu = false;
         public int ElectronCpuCapPercent = 15;
-        public bool LowerPriority = true;
+        public bool LowerPriority = false;
         public int DelaySeconds = 3;
         public bool StopRequested = false;
+
+        [ScriptIgnore]
+        public bool HasTargets { get { return IsolateMateUi || IsolateLive2D; } }
+
+        public static IsolationPolicy FromConfig(AppConfig config, CpuTopologyInfo topology) {
+            var policy = new IsolationPolicy {
+                GameProcess = config.GameProcess,
+                AlwaysActive = config.IsolateAlways,
+                IsolateMateUi = config.IsolateMateUi,
+                IsolateLive2D = config.UseLive2D && config.IsolateLive2D,
+                CapElectronCpu = config.CapElectronCpu,
+                ElectronCpuCapPercent = config.ElectronCpuCapPercent,
+                LowerPriority = config.LowerBackgroundPriority,
+                DelaySeconds = config.DelaySeconds
+            };
+            policy.RestrictToSupportedTargets(topology);
+            return policy;
+        }
+
+        internal void RestrictToSupportedTargets(CpuTopologyInfo topology) {
+            if (topology == null || topology.IsolatedCpuSetIds.Length == 0) IsolateMateUi = false;
+            if (topology == null || !topology.SupportsLive2DExperiment) IsolateLive2D = false;
+            if (!IsolateMateUi) CapElectronCpu = LowerPriority = false;
+            if (!HasTargets) AlwaysActive = false;
+        }
     }
 
     public sealed class IsolationStatus {
@@ -108,6 +133,9 @@ namespace MateLite.Core {
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
         [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(SafeHandle h, int infoClass, IntPtr buf, int size, out int retLen);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
 
         [StructLayout(LayoutKind.Sequential)]
         struct PowerThrottling { public uint Version; public uint ControlMask; public uint StateMask; }
@@ -302,25 +330,41 @@ namespace MateLite.Core {
             return (verify.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) == 0;
         }
 
-        static string ClassifyMateSubprocess(SafeHandle h) {
+        // Require an unambiguous renderer switch. A substring in a URL, feature
+        // value or quoted directory must not opt the browser or GPU process in.
+        internal static bool IsRendererCommand(string commandLine) {
+            if (string.IsNullOrWhiteSpace(commandLine)) return false;
+            int argc;
+            IntPtr argv = CommandLineToArgvW(commandLine, out argc);
+            if (argv == IntPtr.Zero) return false;
+            try {
+                bool renderer = false;
+                for (int i = 1; i < argc; i++) {
+                    string arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+                    if (arg == "--") break;
+                    if (arg == null || !arg.StartsWith("--type=", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (renderer || !string.Equals(arg, "--type=renderer", StringComparison.OrdinalIgnoreCase)) return false;
+                    renderer = true;
+                }
+                return renderer;
+            } finally { LocalFree(argv); }
+        }
+
+        static bool IsMateRenderer(SafeHandle h) {
             const int BufSize = 32768;
             IntPtr buf = Marshal.AllocHGlobal(BufSize);
             try {
                 int retLen;
-                if (NtQueryInformationProcess(h, 60, buf, BufSize, out retLen) != 0) return "unknown";
+                if (NtQueryInformationProcess(h, 60, buf, BufSize, out retLen) != 0) return false;
                 int ptrOffset = IntPtr.Size;
-                if (retLen < ptrOffset + IntPtr.Size) return "main";
+                if (retLen < ptrOffset + IntPtr.Size || retLen > BufSize) return false;
                 ushort byteLen = (ushort)Marshal.ReadInt16(buf, 0);
                 IntPtr strPtr = Marshal.ReadIntPtr(buf, ptrOffset);
-                if (strPtr == IntPtr.Zero || byteLen == 0) return "main";
+                if (strPtr == IntPtr.Zero || byteLen == 0 || byteLen % 2 != 0) return false;
                 long rel = strPtr.ToInt64() - buf.ToInt64();
-                if (rel < ptrOffset + IntPtr.Size || rel + byteLen > BufSize) return "unknown";
-                string cmd = Marshal.PtrToStringUni(strPtr, byteLen / 2) ?? "";
-                if (cmd.IndexOf("--type=renderer", StringComparison.OrdinalIgnoreCase) >= 0) return "renderer";
-                if (cmd.IndexOf("--type=gpu-process", StringComparison.OrdinalIgnoreCase) >= 0) return "gpu";
-                if (cmd.IndexOf("--type=utility", StringComparison.OrdinalIgnoreCase) >= 0) return "utility";
-                return cmd.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) >= 0 ? "other" : "main";
-            } catch { return "unknown"; }
+                if (rel < ptrOffset + IntPtr.Size || rel + byteLen > retLen) return false;
+                return IsRendererCommand(Marshal.PtrToStringUni(strPtr, byteLen / 2));
+            } catch { return false; }
             finally { Marshal.FreeHGlobal(buf); }
         }
 
@@ -712,6 +756,9 @@ namespace MateLite.Core {
                                 if (line == null) { running = false; break; }
                                 var incoming = js.Deserialize<IsolationPolicy>(line);
                                 if (incoming != null) {
+                                    // The Worker independently checks its own hardware even if
+                                    // an older UI supplies the previous all-on policy.
+                                    incoming.RestrictToSupportedTargets(topo);
                                     lock (sync) {
                                         policy = incoming;
                                         if (policy.StopRequested) running = false;
@@ -768,9 +815,9 @@ namespace MateLite.Core {
                     lock (sync) { pol = policy; }
                     if (pol.StopRequested) break;
 
-                    bool shouldActivate = pol.AlwaysActive
+                    bool shouldActivate = pol.HasTargets && (pol.AlwaysActive
                         ? !IsMateForeground(mySession)
-                        : IsForegroundProcess(pol.GameProcess, mySession);
+                        : IsForegroundProcess(pol.GameProcess, mySession));
 
                     if (shouldActivate) { if (!fgWatch.IsRunning) fgWatch.Restart(); }
                     else { fgWatch.Reset(); nextScanMs = 0; }
@@ -792,6 +839,7 @@ namespace MateLite.Core {
                             status.Errors = realUnresolved + (jobState != JobRateState.Disabled ? 1 : 0);
                             status.State = !status.FullyRestored
                                 ? "还原未完全确认（" + status.UnrestoredProcesses + " 项）"
+                                : !pol.HasTargets ? "Windows 默认调度"
                                 : (shouldActivate ? "延迟缓冲中…" : (pol.AlwaysActive ? "伴侣在前台 · 已暂停" : "等待游戏进入前台"));
                             status.Detail = topo.StrategySummary;
                         }
@@ -898,11 +946,8 @@ namespace MateLite.Core {
                                         string.Equals(name, pol.GameProcess, StringComparison.OrdinalIgnoreCase))
                                         continue;
 
-                                    bool candidateMate = pol.IsolateMateUi && (
-                                        string.Equals(name, "直播伴侣", StringComparison.OrdinalIgnoreCase) ||
-                                        string.Equals(name, "GPU_Detect", StringComparison.OrdinalIgnoreCase) ||
-                                        string.Equals(name, "RemoteSystemStatisticHost", StringComparison.OrdinalIgnoreCase) ||
-                                        string.Equals(name, "MediaAnalyze", StringComparison.OrdinalIgnoreCase));
+                                    bool candidateMate = pol.IsolateMateUi &&
+                                        string.Equals(name, "直播伴侣", StringComparison.OrdinalIgnoreCase);
                                     bool candidateLive2d = pol.IsolateLive2D && (
                                         string.Equals(name, "VTube Studio", StringComparison.OrdinalIgnoreCase) ||
                                         string.Equals(name, "ExpressionApp", StringComparison.OrdinalIgnoreCase) ||
@@ -938,13 +983,9 @@ namespace MateLite.Core {
                                         bool isRenderer = false;
                                         if (candidateMate) {
                                             if (string.IsNullOrEmpty(mateRoot) || !AppPaths.IsPathInsideDir(imgPath, mateRoot)) continue;
-                                            if (string.Equals(handleProcName, "直播伴侣", StringComparison.OrdinalIgnoreCase)) {
-                                                string sub = ClassifyMateSubprocess(h);
-                                                if (sub == "renderer" || sub == "utility" || sub == "gpu" || sub == "other") {
-                                                    role = "mate-" + sub;
-                                                    isRenderer = (sub == "renderer");
-                                                }
-                                            } else { role = "mate-helper"; }
+                                            if (!IsMateRenderer(h)) continue;
+                                            role = "mate-renderer";
+                                            isRenderer = true;
                                         } else if (candidateLive2d) {
                                             bool validVts = string.Equals(handleProcName, "VTube Studio", StringComparison.OrdinalIgnoreCase) &&
                                                 !string.IsNullOrEmpty(vtsDir) && AppPaths.IsPathInsideDir(imgPath, vtsDir);
@@ -1267,6 +1308,8 @@ namespace MateLite.Core {
         }
 
         public async Task StartAsync(IsolationPolicy initialPolicy, bool runAsAdmin) {
+            if (initialPolicy == null || !initialPolicy.HasTargets)
+                throw new InvalidOperationException("未选择可用的隔离目标，已保留 Windows 默认调度。");
             await gate.WaitAsync().ConfigureAwait(false);
             try {
                 // 高-06: Refuse launching a second Worker if previous Worker is still alive or exit unconfirmed!

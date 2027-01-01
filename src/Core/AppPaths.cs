@@ -10,6 +10,9 @@ using System.Web.Script.Serialization;
 
 namespace MateLite.Core {
     public sealed class AppConfig {
+        // 0.6.7 and earlier persisted every default as if it had been selected.
+        public const int CurrentDefaultsVersion = 1;
+        public int DefaultsVersion = CurrentDefaultsVersion;
         public string GameProcess = "r5apex_dx12";
         public string GameDisplayName = "APEX";
         public bool UseLive2D = true;
@@ -19,22 +22,22 @@ namespace MateLite.Core {
 
         // Core isolation options
         public bool IsolateAlways = false;
-        public bool IsolateMateUi = true;
-        public bool IsolateLive2D = true;
-        public bool CapElectronCpu = true;
+        public bool IsolateMateUi = false;
+        public bool IsolateLive2D = false;
+        public bool CapElectronCpu = false;
         public int ElectronCpuCapPercent = 15;
-        public bool LowerBackgroundPriority = true;
+        public bool LowerBackgroundPriority = false;
         public int DelaySeconds = 3;
         public bool WorkerAsAdmin = false;
 
         // Companion static optimization options (removed proven-ineffective useEffectComposer in 0.6.3)
-        public bool OptimizeNvencPreset = true;
-        public bool DisableAiAndGifts = true;
+        public bool OptimizeNvencPreset = false;
+        public bool DisableAiAndGifts = false;
         public bool AlignCapture60 = true;
 
         // VTS static optimization options (LowerVtsTrackingQuality removed in 0.6.7: Level_6 is NVIDIA RTX Broadcast!)
-        public bool DisableVtsGpuPriority = true;
-        public bool DownscaleVtsWebcam = true;
+        public bool DisableVtsGpuPriority = false;
+        public bool DownscaleVtsWebcam = false;
         public string TargetWebcamRes = "1280 x 720";
         public bool LimitVtsWindow720p = true;
         public bool CompressVtsMask64 = true;
@@ -91,8 +94,20 @@ namespace MateLite.Core {
             try {
                 if (File.Exists(ConfigFile)) {
                     var js = new JavaScriptSerializer();
-                    var cfg = js.Deserialize<AppConfig>(File.ReadAllText(ConfigFile, Encoding.UTF8));
-                    if (cfg != null) return cfg;
+                    var raw = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(ConfigFile, Encoding.UTF8));
+                    if (raw == null) return new AppConfig();
+                    var cfg = js.ConvertToType<AppConfig>(raw);
+                    object version;
+                    if (!raw.TryGetValue("DefaultsVersion", out version) || !(version is int) || (int)version < 1) {
+                        // These legacy true defaults are now opt-in. Preserve unrelated choices
+                        // (including the foreground rule) and write only on the next explicit save.
+                        cfg.IsolateMateUi = cfg.IsolateLive2D = false;
+                        cfg.CapElectronCpu = cfg.LowerBackgroundPriority = false;
+                        cfg.OptimizeNvencPreset = cfg.DisableAiAndGifts = false;
+                        cfg.DisableVtsGpuPriority = cfg.DownscaleVtsWebcam = false;
+                        cfg.DefaultsVersion = AppConfig.CurrentDefaultsVersion;
+                    }
+                    return cfg;
                 }
             } catch { }
             return new AppConfig();
@@ -338,6 +353,7 @@ namespace MateLite.Core {
     }
 
     public sealed class TxRestoreResult {
+        public bool BroadcastPreserved;
         public TxRestoreStatus Status;
         public int FilesRestored;
         public bool VtsWindowRestored;
@@ -1007,6 +1023,7 @@ namespace MateLite.Core {
 
             var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var steps = new List<RestoreStep>();
+            bool broadcastPreserved = false;
             if (hasFiles) {
                 foreach (var entry in manifest.Files) {
                     string trustedTarget;
@@ -1033,6 +1050,17 @@ namespace MateLite.Core {
 
                     bool existed = File.Exists(trustedTarget);
                     byte[] preBytes = existed ? File.ReadAllBytes(trustedTarget) : null;
+                    if (existed && scope == VtsOptimizer.Scope &&
+                        string.Equals(entry.Key, "vts_config.json", StringComparison.OrdinalIgnoreCase)) {
+                        try {
+                            var safe = VtsOptimizer.PreserveBroadcast(preBytes, snapBytes);
+                            broadcastPreserved = !object.ReferenceEquals(safe, snapBytes);
+                            snapBytes = safe;
+                        } catch (Exception) {
+                            return new TxRestoreResult { Status = TxRestoreStatus.Conflict,
+                                Message = "无法确认旧快照是否保留 NVIDIA Broadcast 面捕，已停止还原 VTS 配置。" };
+                        }
+                    }
                     steps.Add(new RestoreStep {
                         Key = entry.Key,
                         TargetPath = trustedTarget,
@@ -1125,6 +1153,7 @@ namespace MateLite.Core {
             return new TxRestoreResult {
                 Status = TxRestoreStatus.Restored,
                 FilesRestored = steps.Count,
+                BroadcastPreserved = broadcastPreserved,
                 VtsWindowRestored = winRestored
             };
         }

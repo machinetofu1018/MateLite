@@ -64,6 +64,31 @@ namespace MateLite.Core {
             return new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
         }
 
+        // Old versions could back up a CPU tracking mode. Never put that mode back over RTX.
+        // Validate both typed entries, then patch only the value in the restore payload.
+        // The archive and its original checksum remain untouched.
+        internal static byte[] PreserveBroadcast(byte[] current, byte[] snapshot) {
+            const string key = "Config_Webcam_Tracking_Quality";
+            var utf8 = new UTF8Encoding(false, true);
+            var js = NewJson();
+            Func<string, string> tracking = s => GetStr(IndexEntries(
+                js.Deserialize<Dictionary<string, object>>(s.TrimStart('\uFEFF'))), key);
+            string text = utf8.GetString(snapshot);
+            string prior = tracking(text);
+            if (prior == null || !Regex.IsMatch(prior, @"^Level_[1-5]$") || tracking(utf8.GetString(current)) != "Level_6")
+                return snapshot;
+            // Preserve exact formatting and BOM even when the same literal occurs in unrelated fields.
+            var candidates = Regex.Matches(text, "\"Value\"\\s*:\\s*\"(" + prior + ")\"");
+            if (candidates.Count <= 64) {
+                foreach (Match m in candidates) {
+                    int pos = m.Groups[1].Index;
+                    string result = text.Substring(0, pos) + "Level_6" + text.Substring(pos + prior.Length);
+                    if (tracking(result) == "Level_6") return utf8.GetBytes(result);
+                }
+            }
+            throw new InvalidDataException("旧快照中的面捕档位与 NVIDIA Broadcast 冲突，无法安全保留当前档位。");
+        }
+
         static Dictionary<string, List<IndexedEntry>> IndexEntries(Dictionary<string, object> root) {
             var map = new Dictionary<string, List<IndexedEntry>>(StringComparer.Ordinal);
             if (root == null) return map;
@@ -227,7 +252,7 @@ namespace MateLite.Core {
                 var sp = GetUniqueTypedEntry(idx, "BoolData", "Config_Spout_On");
                 if (sp != null && sp["Value"] is bool && (bool)sp["Value"] != cfg.EnableVtsSpout) {
                     sp["Value"] = cfg.EnableVtsSpout; dirty = true;
-                    changes.Add(cfg.EnableVtsSpout ? "开启 Spout2 直通输出" : "关闭 Spout2 输出");
+                    changes.Add(cfg.EnableVtsSpout ? "开启 VTS 的 Spout2 发送" : "关闭 VTS 的 Spout2 发送");
                 }
             }
 
@@ -283,6 +308,7 @@ namespace MateLite.Core {
                 return "没有可还原的 VTS 独立操作快照。";
             var parts = new List<string>();
             if (res.FilesRestored > 0) parts.Add("vts_config.json");
+            if (res.BroadcastPreserved) parts.Add("已保留 NVIDIA Broadcast 面捕");
             if (res.VtsWindowRestored) parts.Add("Unity 窗口注册表");
             return "已还原 VTS 配置：" + string.Join(" · ", parts);
         }
@@ -465,6 +491,7 @@ namespace MateLite.Core {
                     var vr = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa);
                     var vp = new List<string>();
                     if (vr.FilesRestored > 0) vp.Add("VTS 配置");
+                    if (vr.BroadcastPreserved) vp.Add("已保留 NVIDIA Broadcast 面捕");
                     if (vr.VtsWindowRestored) vp.Add("VTS 原始窗口/2K 全屏");
                     if (vp.Count > 0) steps.Add(string.Join(" + ", vp));
                 } else if (mateSeq >= gmSeq && mateSeq >= 0) {
@@ -561,6 +588,7 @@ namespace MateLite.Core {
                             batch.VtsStage = "restored";
                             BackupStore.UpdateUnifiedBatch(batchFile, batch);
                             if (res.FilesRestored > 0) done.Add("VTS " + res.FilesRestored + " 个文件");
+                            if (res.BroadcastPreserved) done.Add("已保留 NVIDIA Broadcast 面捕");
                         } else {
                             errors.Add("VTS：" + res.Message);
                         }
@@ -607,6 +635,7 @@ namespace MateLite.Core {
             if (hasVts) {
                 var v = BackupStore.RestoreLatestSnapshot(VtsOptimizer.Scope, curVtsSa);
                 if (v.FilesRestored > 0) parts.Add("VTS " + v.FilesRestored + " 个文件");
+                if (v.BroadcastPreserved) parts.Add("已保留 NVIDIA Broadcast 面捕");
                 if (v.VtsWindowRestored) parts.Add("VTS Unity 窗口注册表");
             }
             if (SystemTuner.RestoreGameModeBackup()) parts.Add("Windows 游戏模式");
